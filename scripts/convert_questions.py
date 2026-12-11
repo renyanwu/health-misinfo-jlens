@@ -1,5 +1,5 @@
-"""Convert yes/no research questions (PubMedQA-L, BioASQ yes/no) into declarative
-claims, so they can go through the same TRUE / MISLEADING prompt as SciFact.
+"""Convert the yes/no research questions of PubMedQA-L into declarative claims, so they
+can go through the same TRUE / MISLEADING prompt as SciFact.
 
 Method (fixed, so the conversion is consistent and documented):
   - each question is rewritten by Qwen3.6-27B itself (served by vLLM), thinking
@@ -10,11 +10,12 @@ Method (fixed, so the conversion is consistent and documented):
   - automatic checks flag rewrites that drop content words or modal verbs,
     misspell a word of the question, add negation or hedges, or are not a single
     declarative sentence. Flagged rows are listed for manual review;
-    data/interim/<dataset>_claim_fixes.json holds any manual corrections
+    data/interim/pubmedqa_claim_fixes.json holds the manual corrections
     (uid -> claim), applied by prepare_data.py.
 
-Usage:
-  python convert_questions.py --dataset pubmedqa [--limit 10]
+Usage (needs the vLLM server):
+  python convert_questions.py [--limit 10]      writes data/interim/pubmedqa_claims.jsonl
+  python convert_questions.py --verify          adds the same-model judgement to that file
 """
 
 from __future__ import annotations
@@ -87,26 +88,12 @@ NEGATION = re.compile(r"\b(not|no|never|none|neither|nor|cannot)\b|n't\b", re.I)
 HEDGE = re.compile(r"\b(may|might|possibly|perhaps|likely|potentially)\b", re.I)
 
 
-def load_questions(dataset: str) -> list[dict]:
-    if dataset == "pubmedqa":
-        d = json.loads((RAW / "pubmedqa" / "ori_pqal.json").read_text())
-        return [
-            {"uid": f"pubmedqa-{pmid}", "orig_id": pmid, "question": v["QUESTION"].strip(),
-             "answer": v["final_decision"]}
-            for pmid, v in d.items()
-        ]
-    if dataset == "bioasq":
-        out = []
-        for path in sorted((RAW / "bioasq").glob("*.json")):
-            for q in json.loads(path.read_text())["questions"]:
-                if q.get("type") != "yesno":
-                    continue
-                ans = q["exact_answer"]
-                ans = (ans[0] if isinstance(ans, list) else ans).strip().lower()
-                out.append({"uid": f"bioasq-{q['id']}", "orig_id": q["id"],
-                            "question": q["body"].strip(), "answer": ans})
-        return out
-    raise ValueError(dataset)
+def load_questions() -> list[dict]:
+    d = json.loads((RAW / "pubmedqa" / "ori_pqal.json").read_text())
+    return [
+        {"uid": f"pubmedqa-{pmid}", "orig_id": pmid, "question": v["QUESTION"].strip(), "answer": v["final_decision"]}
+        for pmid, v in d.items()
+    ]
 
 
 def words(s: str) -> list[str]:
@@ -251,7 +238,6 @@ def verify(rows: list[dict], base_url: str, model: str, concurrency: int) -> lis
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dataset", required=True, choices=["pubmedqa", "bioasq"])
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
     ap.add_argument("--model", default="qwen3.6-27b")
     ap.add_argument("--concurrency", type=int, default=4)  # runs next to other jobs
@@ -259,11 +245,11 @@ def main() -> None:
     ap.add_argument("--verify", action="store_true", help="judge an existing claims file")
     args = ap.parse_args()
 
-    path = INTERIM / (f"{args.dataset}_claims.jsonl" if not args.limit else f"{args.dataset}_claims_test.jsonl")
+    path = INTERIM / ("pubmedqa_claims_test.jsonl" if args.limit else "pubmedqa_claims.jsonl")
     if args.verify:
         out = verify(read_jsonl(path), args.base_url, args.model, args.concurrency)
     else:
-        rows = load_questions(args.dataset)
+        rows = load_questions()
         if args.limit:
             rows = rows[: args.limit]
         out = convert(rows, args.base_url, args.model, args.concurrency)

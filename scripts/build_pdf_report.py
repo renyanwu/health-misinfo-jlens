@@ -5,8 +5,8 @@ organised by the project's three questions:
   3. false positives and false negatives per condition.
 Figures and tables come from the result files (results/metrics, results/jspace); the text is
 written here after reading them, like report_text/findings.html for the HTML report. The
-page is HTML with print CSS, printed to PDF by headless Chrome, which embeds the fonts (Noto,
-including CJK for the J-lens tokens).
+page is HTML with print CSS, printed to PDF by headless Chrome or Chromium, which embeds the
+fonts (Noto, including CJK for the J-lens tokens).
 
 Also writes discordant_jspace.csv next to the PDF: one row per output that disagrees with the
 ground truth, with its J-space readouts and the path of its J-space page.
@@ -21,6 +21,7 @@ import base64
 import html
 import io
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -67,9 +68,19 @@ def axes_grid(th, ncols, nrows, h, **kw):
     return fig, axes
 
 
-def legend_below(fig, handles, names, ncol=None, y=0.0):
-    fig.legend(handles, names, loc="lower center", ncol=ncol or len(handles), frameon=False, fontsize=6.8,
-               labelcolor=TH["ink2"], bbox_to_anchor=(0.5, y))
+def legend_below(fig, handles, names):
+    fig.legend(handles, names, loc="lower center", ncol=len(handles), frameon=False, fontsize=6.8,
+               labelcolor=TH["ink2"], bbox_to_anchor=(0.5, 0.0))
+
+
+def print_pdf(html_path: Path, pdf_path: Path) -> None:
+    """Print an HTML file to PDF with headless Chrome / Chromium."""
+    chrome = next((b for b in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser") if shutil.which(b)), None)
+    if chrome is None:
+        raise SystemExit(f"Chrome or Chromium is needed to print {html_path.name} to PDF (the HTML file is written)")
+    subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--no-pdf-header-footer",
+                    "--virtual-time-budget=20000", f"--print-to-pdf={pdf_path}", html_path.resolve().as_uri()],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
 
 
 def fig_q1(th, summaries):
@@ -230,8 +241,8 @@ def fig_reasoning(th, taucs, comms):
 # Tables
 # --------------------------------------------------------------------------- #
 
-def ci(v, lo, hi, f="{:.2f}"):
-    return br.Raw(f"{f.format(v)} <span class='ci'>[{lo:.2f}, {hi:.2f}]</span>")
+def ci(v, lo, hi):
+    return br.Raw(f"{v:.2f} <span class='ci'>[{lo:.2f}, {hi:.2f}]</span>")
 
 
 def p_fmt(p):
@@ -397,11 +408,8 @@ h3 { font-size: 10.8pt; margin: 11pt 0 3pt; }
 p { margin: 0 0 5pt; }
 ul, ol { margin: 2pt 0 6pt; padding-left: 14pt; } li { margin: 0 0 3.5pt; }
 .kicker { font-size: 7.5pt; letter-spacing: .06em; text-transform: uppercase; color: #52514e; }
-.lede { font-size: 11pt; color: #2b2a28; margin-bottom: 6pt; }
 .meta { font-size: 8.2pt; color: #52514e; }
 .sub { font-size: 8pt; color: #52514e; }
-.box { background: #f4f3f0; border-left: 2.5pt solid #1c5cab; padding: 7pt 10pt 3pt; margin: 9pt 0; }
-.box .q { font-weight: 700; margin: 4pt 0 2pt; color: #1c5cab; }
 figure { margin: 6pt 0 8pt; break-inside: avoid; }
 figure img { width: 100%; display: block; }
 figcaption { font-size: 7.8pt; color: #52514e; margin-top: 3pt; }
@@ -429,7 +437,6 @@ details summary::-webkit-details-marker { display: none; }
 code { font-family: "DejaVu Sans Mono", monospace; font-size: 7.6pt; }
 pre.prompt { white-space: pre-wrap; font-family: "DejaVu Sans Mono", "Noto Sans CJK SC", monospace; font-size: 6.8pt;
   line-height: 1.38; background: #f4f3f0; padding: 6pt 8pt; margin: 4pt 0 8pt; }
-.cols { columns: 2; column-gap: 16pt; } .cols li { break-inside: avoid; }
 """
 
 
@@ -577,9 +584,7 @@ V at each tenth of the thinking, settling points, top J-lens tokens, page path).
            f"<style>{CSS}</style></head><body>{''.join(parts)}</body></html>")
     out_html = out_pdf.with_suffix(".html")
     out_html.write_text(doc, encoding="utf-8")
-    subprocess.run(["google-chrome", "--headless=new", "--disable-gpu", "--no-sandbox", "--no-pdf-header-footer",
-                    "--virtual-time-budget=20000", f"--print-to-pdf={out_pdf}", out_html.resolve().as_uri()],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
+    print_pdf(out_html, out_pdf)
     print("wrote", out_pdf, f"{out_pdf.stat().st_size / 1e6:.1f} MB;", out_html.name, ";", n_csv, "wrong outputs in discordant_jspace.csv")
 
 

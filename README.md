@@ -44,7 +44,7 @@ One-word answers, macro-F1 (accuracy):
 scripts/            Python tools
   common.py             prompts, reasoning levels, sampling, rating rules (shared by everything)
   prepare_data.py       builds data/processed/ from the raw downloads
-  convert_questions.py  rewrites yes/no questions (PubMedQA-L, BioASQ) as claims
+  convert_questions.py  rewrites the yes/no questions of PubMedQA-L as claims
   fakehealth_feedback.py  writes prompt 3's notes (summaries of reviewer notes on 3-star stories)
   generate.py           runs the items through the vLLM server at each reasoning level
   cut_sweep.py          stops stored high traces at ten points and forces the answer
@@ -55,17 +55,15 @@ scripts/            Python tools
   followup_report.py    results of the graded prompts and of the cut sweep
   jlens_core.py         J-lens readout
   jspace_extract.py     J-lens readouts: before reasoning (all items) and along transcripts
-  jspace_report.py      J-space statistics, figures, one page per wrong output
+  jspace_report.py      J-space statistics, one page per wrong output
   build_report.py       HTML report (text in report_text/)
   build_pdf_report.py   PDF report; also writes every wrong output with its J-space readouts
   build_examples_pdf.py examples: right at low, wrong at high
-  compare_answer_modes.py, jspace_refresh.py   used by run 1 only (see Notes)
 pipelines/          shell drivers that chain the tools
-  run_fresh.sh          smoke test, then the full pipeline per dataset
-  run_dataset_pipeline.sh  generation -> metrics -> J-space extraction -> J-space report
+  run_pipeline.sh       smoke test, then per dataset: generation, metrics, J-lens readouts, J-space report
   run_followups.sh      cut sweep, then the graded prompts
-  run1/                 drivers of the first run (free-form answers, later replaced)
-report_text/        hand-written text of the HTML report (run1/: the first run's)
+  lib.sh                shared settings; starts and stops the vLLM server
+report_text/        hand-written text of the HTML report
 docs/               reports and design decisions
 data/interim/       small derived files needed to reproduce the prompts
 ```
@@ -74,13 +72,16 @@ Not in the repository (see `.gitignore`): `models/`, `data/raw/`, `data/processe
 
 ## Setup
 
-Python 3.12:
+**Hardware.** One GPU that holds the 27B model in BF16 (about 56 GB). The runs here used a machine with 121 GB of
+unified memory.
+
+**Python 3.12:**
 
 ```bash
 python -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
-Model and lenses (about 60 GB):
+**Model and lenses** (about 60 GB):
 
 ```bash
 hf download Qwen/Qwen3.6-27B --local-dir models/Qwen3.6-27B
@@ -89,23 +90,23 @@ hf download neuronpedia/jacobian-lens --include "qwen3.6-27b/*" --local-dir mode
 
 The lenses are the pre-fitted J-lens and J++ lens for Qwen3.6-27B from the paper "Verbalizable Representations Form
 a Global Workspace in Language Models" (library: https://github.com/anthropics/jacobian-lens). A lens is fitted to
-one set of weights; do not reuse it for another model version. `jspace_report.py` optionally reads the library's
-`assets/qwen_gloss.json.gz` (English glosses of CJK tokens) from `third_party/jacobian-lens/`.
+one set of weights; do not reuse it for another model version.
 
-vLLM server (the drivers start and stop the container by its name):
+**vLLM server.** Create the container once; the drivers start and stop it by name:
 
 ```bash
-docker run -d --name qwen36-vllm --gpus all --network host --ipc host \
+docker create --name qwen36-vllm --gpus all --network host --ipc host \
   -v "$PWD/models/Qwen3.6-27B:/models/Qwen3.6-27B:ro" nvcr.io/nvidia/vllm:26.05.post1-py3 \
   vllm serve /models/Qwen3.6-27B --served-model-name qwen3.6-27b --host 127.0.0.1 --port 8000 \
   --dtype bfloat16 --max-model-len 32768 --gpu-memory-utilization 0.80 --max-num-seqs 192 \
   --language-model-only --enable-prefix-caching --reasoning-parser qwen3
 ```
 
-The drivers call docker as `sg docker -c "docker ..."`, expect the environment in `.venv/`, and stop the server
-before the J-space extraction, because the server and the Hugging Face copy of the model do not fit in memory together.
+The drivers stop the server before the J-lens steps, because the server and the Hugging Face copy of the model do
+not fit in memory together. Their settings (Python interpreter, container name, server address, parallel requests)
+can be changed through environment variables, listed at the top of `pipelines/lib.sh`.
 
-Data, under `data/raw/`:
+**Data**, under `data/raw/`:
 
 | dataset | source | expected path |
 |---|---|---|
@@ -115,18 +116,36 @@ Data, under `data/raw/`:
 | PubHealthTab | https://github.com/mubasharaak/PubHealthTab | `pubhealthtab/pubhealthtab.jsonl` |
 | PubMedQA-L | https://github.com/pubmedqa/pubmedqa | `pubmedqa/ori_pqal.json` |
 
+Only FakeHealth is needed for the experiments below: `git clone https://github.com/EnyanDai/FakeHealth data/raw/fakehealth/repo`.
+
+**PDF reports** need Chrome or Chromium and the Noto fonts (Noto Sans, Noto Serif, Noto Sans CJK).
+
+## Quick check (about an hour)
+
+Runs the whole pipeline on 20 stories, to confirm that everything is installed:
+
+```bash
+cd scripts
+python prepare_data.py --datasets fakehealth_demo
+../pipelines/run_pipeline.sh fakehealth_demo
+python build_report.py --datasets fakehealth_demo --out ../results/report/demo.html
+```
+
+Progress is written to `logs/pipeline.log`; the results are in `results/metrics/fakehealth_demo/`,
+`results/jspace/fakehealth_demo/report/` and `results/report/demo.html`.
+
 ## Running the FakeHealth experiments
 
 ```bash
 cd scripts
 python prepare_data.py --datasets fakehealth,fakehealth_p2,fakehealth_p3,fakehealth_g2,fakehealth_g3
 
-# prompts 1-3: generation at four levels, metrics, J-space (0 = keep every wrong output's transcript)
-../pipelines/run_fresh.sh fakehealth:0 fakehealth_p2:0 fakehealth_p3:0
+# prompts 1-3: generation at four levels, metrics, J-lens readouts, J-space report (about 1.5 days each)
+../pipelines/run_pipeline.sh fakehealth fakehealth_p2 fakehealth_p3
 python compare_prompts.py
 python verdict_timeline.py
 
-# follow-ups: cut sweep and graded prompts (generation only)
+# follow-ups: cut sweep and graded prompts (generation only, about 3 days)
 ../pipelines/run_followups.sh
 python followup_report.py
 
@@ -134,9 +153,9 @@ python followup_report.py
 python build_report.py && python build_pdf_report.py && python build_examples_pdf.py
 ```
 
-Single steps, for any dataset: `generate.py --dataset <name> --conditions off,low,medium,high --structured`,
-`metrics.py --dataset <name>`, `jspace_extract.py prompt|transcripts --dataset <name>`, `jspace_report.py --dataset <name>`.
-Generation is resumable: finished items are skipped.
+Single steps, for any dataset: `generate.py --dataset <name>`, `metrics.py --dataset <name>`,
+`jspace_extract.py prompt|transcripts --dataset <name>`, `jspace_report.py --dataset <name>`.
+Every step skips what is already done, so an interrupted run can be started again.
 
 Prompt 3 uses the notes in `data/interim/fakehealth_feedback_summaries.json`. `fakehealth_feedback.py` writes that
 file (it needs the server); rerunning it may give slightly different notes.
@@ -144,7 +163,6 @@ file (it needs the server); rerunning it may give slightly different notes.
 ## Notes
 
 - **Reproducibility.** Each request has a fixed seed, but the server's sampling is not bitwise reproducible, so a rerun gives slightly different traces.
-- **Run 1.** The first run (31 Oct - 2 Nov 2026: SciFact, Check-COVID, PubMedQA-L, PubHealthTab) let the model answer in free text. It was replaced by the structured runs; its drivers are in `pipelines/run1/` and its report text in `report_text/run1/`.
 - **Data.** The datasets are not redistributed here. `data/interim/` holds only what the code cannot rebuild exactly: prompt 3's notes, and the PubMedQA-L questions rewritten as claims with their manual corrections.
 - **Limits.** The FakeHealth labels rate the quality of the reporting, not whether a claim is true. The low budget measures interrupted reasoning, not brief reasoning. The pass mark for counted ratings was tuned on labelled stories (5-fold cross-validation).
 

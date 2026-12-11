@@ -11,19 +11,27 @@ Pre-reasoning readout position: the last token of the thinking prompt
 ("<think>\\n"), i.e. the state from which the first reasoning token is generated.
 
 Outputs (results/jspace/<dataset>/report/):
-  prereason_auc.csv        AUC of V (per layer, per position, per lens) for the
-                           final verdict of every condition and for ground truth
-  prereason_cases.csv      per claim x condition: verdict, gold, pre-reasoning lean
-  discordant_origin.csv    discordant cases split into pre-committed vs reasoning-induced
-  trajectory_auc.csv       AUC of V per thinking decile (when does the verdict appear?)
-  commitment.csv           per transcript: J-space vs verbal commitment point
-  figs/*.png, cases/*.html, index.html
+  prereason_auc.csv          AUC of V (per layer, per position, per lens) for the
+                             final verdict of every condition and for ground truth
+  prereason_primary_auc.csv  the same at the last prompt token, workspace band, with
+                             bootstrap intervals
+  prereason_cases.csv        per item x condition: verdict, gold, pre-reasoning lean
+  prereason_status_pct.csv   where TP / FP / FN / TN sit on the pre-reasoning scale
+  prereason_flips.csv        items whose answer changes with thinking
+  discordant_origin.csv      wrong outputs split into pre-committed vs reasoning-induced
+  probe_auc.csv              linear probe on the residual, and text-only controls
+  trajectory_auc.csv         AUC of V per tenth of the thinking (when does the verdict appear?)
+  commitment.csv             per transcript: J-space vs verbal commitment point
+  cases/*.html, index.html, discordant_index.csv   one page per wrong output
+
+Usage: python jspace_report.py --dataset fakehealth
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import html
 import io
 import json
@@ -40,14 +48,10 @@ import torch
 from sklearn.metrics import roc_auc_score
 from transformers import AutoTokenizer
 
-from common import DATA_DIR, MODEL_DIR, RESULTS_DIR, read_jsonl, with_final_verdict
+from common import DATA_DIR, IM_END_ID, MODEL_DIR, RESULTS_DIR, ROOT, read_jsonl
 
 COND_ORDER = ["off", "low", "medium", "high"]
-COND_COLORS = {"off": "#9ecae1", "low": "#6baed6", "medium": "#3182bd", "high": "#08519c"}
-LENS_COLORS = {"jlens": "#08519c", "jpp": "#e6550d", "logitlens": "#969696"}
 MIS_COLOR, TRUE_COLOR = "#d95f02", "#1b9e77"
-
-IM_END, IM_START, THINK_OPEN, THINK_CLOSE = 248046, 248045, 248068, 248069
 
 
 def bands(n_layers: int) -> dict[str, list[int]]:
@@ -64,24 +68,10 @@ def gi(tokset, name):
     return tokset["group_order"].index(name)
 
 
-def vscore(agg: torch.Tensor, tokset, kind: str = "core") -> np.ndarray:
-    """[..., L, G] group scores -> [..., L] verdict score (MISLEADING minus TRUE)."""
+def vscore(agg: torch.Tensor, tokset) -> np.ndarray:
+    """[..., L, G] group scores -> [..., L] verdict score (MISLEADING minus TRUE core words)."""
     a = agg.float()
-    if kind == "core":
-        v = a[..., gi(tokset, "F_core")] - a[..., gi(tokset, "T_core")]
-    elif kind == "all":
-        v = a[..., gi(tokset, "F_all")] - a[..., gi(tokset, "T_all")]
-    elif kind == "label":
-        v = a[..., gi(tokset, "lab_M")] - a[..., gi(tokset, "lab_T")]
-    else:
-        raise ValueError(kind)
-    return v.numpy()
-
-
-def salience(agg: torch.Tensor, tokset) -> np.ndarray:
-    a = agg.float()
-    top = torch.maximum(a[..., gi(tokset, "F_core")], a[..., gi(tokset, "T_core")])
-    return (top - a[..., gi(tokset, "ctrl")]).numpy()
+    return (a[..., gi(tokset, "F_core")] - a[..., gi(tokset, "T_core")]).numpy()
 
 
 def safe_auc(y, s):
@@ -95,7 +85,7 @@ def safe_auc(y, s):
 def named_positions(ids: list[int], mode: str) -> dict[str, int]:
     """Absolute indices of the readout positions inside a prompt."""
     T = len(ids)
-    user_end = max(i for i, t in enumerate(ids) if t == IM_END)
+    user_end = max(i for i, t in enumerate(ids) if t == IM_END_ID)
     out = {"user_end": user_end, "instr_end": user_end - 1, "assistant": user_end + 3}
     if mode == "think":
         out["think_open"] = T - 1
@@ -122,9 +112,8 @@ def load_verdicts(dataset: str) -> pd.DataFrame:
         p = RESULTS_DIR / "generations" / dataset / f"{c}.jsonl"
         if not p.exists():
             continue
-        for r in with_final_verdict(read_jsonl(p)):
+        for r in read_jsonl(p):
             rows.append({"uid": r["uid"], "condition": c, "verdict": r["verdict"], "gold": r["gold"],
-                         "verdict_source": r["verdict_source"],
                          "p_misleading": r.get("p_misleading", np.nan), "claim": r["claim"],
                          "n_think": r.get("n_think_tokens", 0), "think_end": r.get("think_end", "none"),
                          "think_text": r.get("think_text", ""), "answer_text": r.get("answer_text", "")})
@@ -136,7 +125,7 @@ def load_verdicts(dataset: str) -> pd.DataFrame:
 # --------------------------------------------------------------------------- #
 
 
-def prereason(dataset, pr, tokset, verd: pd.DataFrame, out: Path, n_layers: int, tok=None):
+def prereason(pr, tokset, verd: pd.DataFrame, out: Path, n_layers: int, tok=None):
     B = bands(n_layers)
     ws = B["workspace"]
     uids = [u for u in pr if u in set(verd.uid)]
@@ -145,8 +134,8 @@ def prereason(dataset, pr, tokset, verd: pd.DataFrame, out: Path, n_layers: int,
     conds = [c for c in COND_ORDER if c in vw.columns]
     gold = np.array([pr[u]["gold"] == "MISLEADING" for u in uids], dtype=int)
 
-    # V[pos_name][lens] -> [n_claims, L]
-    V, LAB, SAL = {}, {}, {}
+    # V[pos_name][lens] -> [n_items, L]
+    V = {}
     for mode in ("think", "nothink"):
         for u_i, u in enumerate(uids):
             r = pr[u][mode]
@@ -157,8 +146,6 @@ def prereason(dataset, pr, tokset, verd: pd.DataFrame, out: Path, n_layers: int,
                 for lens in lenses:
                     agg = r["last"][lens]["agg"][absidx - last0]  # [L, G]
                     V.setdefault(key, {}).setdefault(lens, np.zeros((len(uids), n_layers)))[u_i] = vscore(agg, tokset)
-                    LAB.setdefault(key, {}).setdefault(lens, np.zeros((len(uids), n_layers)))[u_i] = vscore(agg, tokset, "label")
-                    SAL.setdefault(key, {}).setdefault(lens, np.zeros((len(uids), n_layers)))[u_i] = salience(agg, tokset)
             for pname, src in (("claim_mean", r["span_mean"]), ("claim_last", {k: v["agg"] for k, v in r["claim_last"].items()})):
                 key = f"{mode}:{pname}"
                 for lens in lenses:
@@ -259,12 +246,6 @@ def prereason(dataset, pr, tokset, verd: pd.DataFrame, out: Path, n_layers: int,
             flips.append({"condition": c, "n_changed": int(m.sum()), "to_misleading": int(y.sum()),
                           "to_true": int((1 - y).sum()), "auc_final_verdict": safe_auc(y, prim[m])})
     pd.DataFrame(flips).to_csv(out / "prereason_flips.csv", index=False)
-
-    try:
-        plot_prereason_auc(auc, conds, out / "figs", dataset, n_layers, B)
-        plot_prereason_dist(prim, thr, vw.loc[uids], conds, gold, out / "figs", dataset)
-    except Exception as e:
-        print(f"[warn] pre-reasoning plots failed: {e!r}")
     return {"uids": uids, "V": V, "thr": thr, "prim": prim, "cases": cases, "auc": auc, "orig": orig, "lenses": lenses}
 
 
@@ -274,57 +255,6 @@ def top_tokens(top_last, tok, n_layers, k=5) -> dict:
         return {}
     layers = [int(round(f * n_layers)) for f in (0.56, 0.75, 0.875)]  # 36, 48, 56 of 64
     return {f"top_L{l}": " | ".join(tok.decode([int(t)]).replace("\n", "\\n") for t in top_last[l][:k]) for l in layers}
-
-
-def plot_prereason_auc(auc, conds, figdir, dataset, n_layers, B):
-    figdir.mkdir(parents=True, exist_ok=True)
-    fig, axes = plt.subplots(1, 3, figsize=(15, 3.8), sharey=True)
-    pos_list = [("think:think_open", "before reasoning (last prompt token)"),
-                ("think:claim_mean", "claim tokens (mean)"),
-                ("nothink:answer_pos", "direct-answer position (no thinking)")]
-    for ax, (pos, title) in zip(axes, pos_list):
-        for c in conds:
-            d = auc[(auc.position == pos) & (auc.lens == "jlens") & (auc.target == f"verdict_{c}")]
-            d = d[d.layer.apply(lambda x: isinstance(x, (int, np.integer)))].sort_values("layer")
-            ax.plot(d.layer.astype(int), d.auc, color=COND_COLORS[c], label=f"final verdict ({c})", lw=1.4)
-        d = auc[(auc.position == pos) & (auc.lens == "jlens") & (auc.target == "gold")]
-        d = d[d.layer.apply(lambda x: isinstance(x, (int, np.integer)))].sort_values("layer")
-        ax.plot(d.layer.astype(int), d.auc, color="#636363", ls="--", label="ground truth", lw=1.2)
-        d = auc[(auc.position == pos) & (auc.lens == "logitlens") & (auc.target == f"verdict_{conds[-1]}")]
-        d = d[d.layer.apply(lambda x: isinstance(x, (int, np.integer)))].sort_values("layer")
-        ax.plot(d.layer.astype(int), d.auc, color="#bdbdbd", ls=":", label=f"logit lens ({conds[-1]})", lw=1.2)
-        ws = B["workspace"]
-        ax.axvspan(ws[0], ws[-1], color="#f0f0f0", zorder=0)
-        ax.axhline(0.5, color="#999999", lw=0.6)
-        ax.set_title(title, fontsize=10)
-        ax.set_xlabel("layer")
-        ax.spines[["top", "right"]].set_visible(False)
-    axes[0].set_ylabel("AUC of J-lens verdict score V")
-    axes[-1].legend(frameon=False, fontsize=7, loc="lower right")
-    fig.suptitle(f"{dataset}: how well the J-space verdict score predicts the model's final answer (shaded: workspace band)", fontsize=10)
-    fig.tight_layout()
-    fig.savefig(figdir / "prereason_auc_by_layer.png", dpi=160)
-    plt.close(fig)
-
-
-def plot_prereason_dist(prim, thr, vw, conds, gold, figdir, dataset):
-    fig, axes = plt.subplots(1, len(conds), figsize=(3.3 * len(conds), 3.2), sharey=True)
-    axes = np.atleast_1d(axes)
-    bins = np.linspace(np.percentile(prim, 1), np.percentile(prim, 99), 30)
-    for ax, c in zip(axes, conds):
-        v = vw[c].to_numpy()
-        ax.hist(prim[v == "MISLEADING"], bins=bins, alpha=0.6, color=MIS_COLOR, label="final: MISLEADING")
-        ax.hist(prim[v == "TRUE"], bins=bins, alpha=0.6, color=TRUE_COLOR, label="final: TRUE")
-        ax.axvline(thr, color="#333333", lw=0.8, ls="--")
-        ax.set_title(f"{c}", fontsize=10)
-        ax.set_xlabel("V before reasoning (workspace mean)")
-        ax.spines[["top", "right"]].set_visible(False)
-    axes[0].set_ylabel("claims")
-    axes[0].legend(frameon=False, fontsize=7)
-    fig.suptitle(f"{dataset}: pre-reasoning J-space verdict score, split by the final answer in each condition", fontsize=10)
-    fig.tight_layout()
-    fig.savefig(figdir / "prereason_V_hist.png", dpi=160)
-    plt.close(fig)
 
 
 # --------------------------------------------------------------------------- #
@@ -362,7 +292,7 @@ def verbal_commitment(tok, think_ids: list[int], final_verdict: str) -> tuple[in
     return None, None
 
 
-def trajectories(dataset, tokset, verd, pre, out: Path, n_layers: int, tok, smooth: int = 32):
+def trajectories(dataset, tokset, out: Path, n_layers: int, tok, smooth: int = 32):
     B = bands(n_layers)
     ws = B["workspace"]
     tdir = RESULTS_DIR / "jspace" / dataset / "transcripts"
@@ -373,7 +303,6 @@ def trajectories(dataset, tokset, verd, pre, out: Path, n_layers: int, tok, smoo
         seg = d["seg"]
         P, Tt, S = seg["prompt"], seg["think"], seg["suffix"]
         v = vscore(d["agg"]["jlens"], tokset)[:, ws].mean(1)  # [T]
-        vlab = vscore(d["agg"]["jlens"], tokset, "label")[:, ws].mean(1)
         rec = {"uid": d["uid"], "condition": d["condition"], "group": d["group"], "gold": d["gold"],
                "verdict": d["verdict"], "T_think": Tt, "think_end": d.get("think_end"),
                "V_pre": float(v[P - 1]), "V_answer": float(v[P + Tt + S - 1])}
@@ -389,7 +318,7 @@ def trajectories(dataset, tokset, verd, pre, out: Path, n_layers: int, tok, smoo
             vb_tok, vb_text = verbal_commitment(tok, d["ids"][P:P + Tt], d["verdict"])
             rec["verbal_commit_frac"] = vb_tok / Tt if vb_tok is not None else np.nan
             rec["verbal_commit_text"] = vb_text
-            curves[(d["uid"], d["condition"])] = (v, vlab, seg)
+            curves[(d["uid"], d["condition"])] = v
             smoothed[(d["uid"], d["condition"])] = ths
         recs.append(rec)
     df = pd.DataFrame(recs)
@@ -438,52 +367,7 @@ def trajectories(dataset, tokset, verd, pre, out: Path, n_layers: int, tok, smoo
                          "auc_gold": safe_auc(y_g, d[col]), "n": len(d)})
     tauc = pd.DataFrame(rows)
     tauc.to_csv(out / "trajectory_auc.csv", index=False)
-    try:
-        plot_trajectories(df, tauc, out / "figs", dataset)
-    except Exception as e:
-        print(f"[warn] trajectory plot failed: {e!r}")
     return df, curves
-
-
-def plot_trajectories(df, tauc, figdir, dataset):
-    conds = [c for c in COND_ORDER if c in set(tauc.condition)]
-    if not conds:
-        return
-    labels = ["pre"] + [f"{10*k}-{10*k+10}%" for k in range(10)] + ["answer"]
-    cols = ["V_pre"] + [f"dec{k}" for k in range(10)] + ["V_answer"]
-    fig, axes = plt.subplots(1, len(conds) + 1, figsize=(4.2 * (len(conds) + 1), 3.6))
-    ax = axes[0]
-    for c in conds:
-        d = tauc[tauc.condition == c].set_index("point").loc[cols]
-        ax.plot(range(len(cols)), d.auc_verdict, "o-", color=COND_COLORS[c], ms=3, label=c)
-    ax.axhline(0.5, color="#999999", lw=0.6)
-    ax.set_xticks(range(len(cols)), labels, rotation=60, fontsize=7)
-    ax.set_ylabel("AUC for final verdict")
-    ax.set_title("J-space verdict readability over the reasoning", fontsize=9)
-    ax.legend(frameon=False, fontsize=8)
-    ax.spines[["top", "right"]].set_visible(False)
-    for ax, c in zip(axes[1:], conds):
-        d = df[(df.condition == c)].dropna(subset=["dec0"])
-        for (grp, verdict), color, ls in [(("discordant", "MISLEADING"), MIS_COLOR, "-"), (("discordant", "TRUE"), TRUE_COLOR, "-"),
-                                          (("concordant", "MISLEADING"), MIS_COLOR, ":"), (("concordant", "TRUE"), TRUE_COLOR, ":")]:
-            dd = d[(d.group == grp) & (d.verdict == verdict)]
-            if len(dd) < 3:
-                continue
-            m = dd[cols].mean().to_numpy()
-            se = dd[cols].std().to_numpy() / np.sqrt(len(dd))
-            name = {"discordant": "wrong", "concordant": "right"}[grp]
-            et = ("FP" if verdict == "MISLEADING" else "FN") if grp == "discordant" else ""
-            ax.plot(range(len(cols)), m, ls=ls, color=color, label=f"{name}: said {verdict} {et} (n={len(dd)})")
-            ax.fill_between(range(len(cols)), m - se, m + se, color=color, alpha=0.12)
-        ax.set_xticks(range(len(cols)), labels, rotation=60, fontsize=7)
-        ax.set_title(f"{c}: mean V along the reasoning", fontsize=9)
-        ax.legend(frameon=False, fontsize=6)
-        ax.spines[["top", "right"]].set_visible(False)
-    axes[1].set_ylabel("V (MISLEADING − TRUE), workspace mean")
-    fig.suptitle(dataset, fontsize=10)
-    fig.tight_layout()
-    fig.savefig(figdir / "trajectories.png", dpi=160)
-    plt.close(fig)
 
 
 # --------------------------------------------------------------------------- #
@@ -527,7 +411,7 @@ def case_page(d, tok, tokset, verd_row, pre_row, curves, n_layers, gloss) -> str
         for c in COND_ORDER if c in verd_row
     )
     parts = [f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>{html.escape(d['uid'])} {d['condition']}</title><style>{CSS}</style></head><body>"]
-    parts.append(f"<p><a href='../index.html'>&larr; all cases</a></p>")
+    parts.append("<p><a href='../index.html'>&larr; all cases</a></p>")
     et = "FP (true claim flagged as misleading)" if d["verdict"] == "MISLEADING" else "FN (misleading claim accepted as true)"
     parts.append(f"<h1>{html.escape(d['uid'])} &mdash; condition <b>{d['condition']}</b> &mdash; {et}</h1>")
     parts.append(f"<div class='claim'>{html.escape(verd_row['claim'])}</div>")
@@ -543,7 +427,7 @@ def case_page(d, tok, tokset, verd_row, pre_row, curves, n_layers, gloss) -> str
     # Trajectory figure
     key = (d["uid"], d["condition"])
     if key in curves:
-        v, vlab, _ = curves[key]
+        v = curves[key]
         fig, ax = plt.subplots(figsize=(11, 2.8))
         x = np.arange(len(v))
         k = 16
@@ -576,7 +460,7 @@ def case_page(d, tok, tokset, verd_row, pre_row, curves, n_layers, gloss) -> str
     rows = []
     for l in reversed(show_layers):
         cells = []
-        for gj, p in enumerate(grid):
+        for gj in range(len(grid)):
             t = int(top[gj, li[l], 0])
             s = tok_str(tok, t)
             g = gloss.get(t)
@@ -739,26 +623,25 @@ def probe_analysis(dataset, verd: pd.DataFrame, out: Path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dataset", default="scifact")
+    ap.add_argument("--dataset", required=True)
     ap.add_argument("--results-dir", default=None, help="override (testing)")
     ap.add_argument("--tokenizer", default=str(MODEL_DIR))
     ap.add_argument("--skip-transcripts", action="store_true", help="pre-reasoning part only, e.g. while transcripts are still being extracted")
-    ap.add_argument("--gloss", default=str(Path(__file__).resolve().parents[1] / "third_party/jacobian-lens/assets/qwen_gloss.json.gz"))
+    ap.add_argument("--gloss", default=str(ROOT / "third_party/jacobian-lens/assets/qwen_gloss.json.gz"),
+                    help="optional English glosses of CJK tokens (from the jacobian-lens library)")
     args = ap.parse_args()
     global RESULTS_DIR
     if args.results_dir:
         RESULTS_DIR = Path(args.results_dir)
     base = RESULTS_DIR / "jspace" / args.dataset
     out = base / "report"
-    (out / "figs").mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     tokset = json.loads((base / "token_sets.json").read_text())
     tok = AutoTokenizer.from_pretrained(args.tokenizer)
-    gloss = {}
-    try:
-        import gzip
-        gloss = {int(k): v for k, v in json.load(gzip.open(args.gloss)).items()}
-    except Exception as e:  # gloss is optional (English glosses for CJK tokens)
-        print("no gloss:", e)
+    gloss = {}  # optional: English glosses for CJK tokens in the per-output pages
+    if Path(args.gloss).exists():
+        with gzip.open(args.gloss, "rt", encoding="utf-8") as f:
+            gloss = {int(k): v for k, v in json.load(f).items()}
     verd = load_verdicts(args.dataset)
     pr_path = base / "prompt_readouts.pt"
     pre = None
@@ -766,7 +649,7 @@ def main():
     if pr_path.exists():
         pr = torch.load(pr_path, weights_only=False)
         n_layers = next(iter(pr.values()))["think"]["last"]["jlens"]["agg"].shape[1]
-        pre = prereason(args.dataset, pr, tokset, verd, out, n_layers, tok)
+        pre = prereason(pr, tokset, verd, out, n_layers, tok)
         print(pre["orig"].to_string(index=False))
         a = pre["auc"]
         print(a[(a.lens == "jlens") & (a.layer == "workspace")].pivot(index="position", columns="target", values="auc").round(3).to_string())
@@ -780,7 +663,7 @@ def main():
     if tfiles:
         if n_layers is None:
             n_layers = torch.load(tfiles[0], weights_only=False)["agg"]["jlens"].shape[1]
-        df, curves = trajectories(args.dataset, tokset, verd, pre, out, n_layers, tok)
+        df, curves = trajectories(args.dataset, tokset, out, n_layers, tok)
         idx = build_pages(args.dataset, tokset, verd, pre, curves, out, n_layers, tok, gloss)
         print("pages:", len(idx))
         if not df.empty and "jspace_commit_decile" in df:

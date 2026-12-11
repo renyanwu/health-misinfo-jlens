@@ -5,19 +5,21 @@ Ground truth mapping:
   Check-COVID  SUPPORT  -> TRUE, REFUTE     -> MISLEADING, NOTENOUGHINFO -> NEI
   PubHealthTab SUPPORTS -> TRUE, REFUTES    -> MISLEADING, NOT ENOUGH INFO -> NEI
   PubMedQA-L   yes      -> TRUE, no         -> MISLEADING, maybe -> NEI
-  BioASQ-7b    yes      -> TRUE, no         -> MISLEADING (yes/no questions only)
   FakeHealth   HealthStory stars 0-2 -> MISLEADING, 4-5 -> TRUE, 3 -> NEI (see fakehealth_rows);
                fakehealth_p2 / fakehealth_p3: the same stories with prompts 2 and 3
                fakehealth_g2 / fakehealth_g3: the same stories, rated per criterion
+               fakehealth_demo: 20 of the stories, for a quick end-to-end check
 
-PubMedQA-L and BioASQ are questions; convert_questions.py first rewrites each
-question as the claim that states the "yes" answer (data/interim/).
+PubMedQA-L is questions; convert_questions.py first rewrites each question as the
+claim that states the "yes" answer (data/interim/pubmedqa_claims.jsonl).
 
 Only the labelled splits are used (SciFact train+dev; SciFact test labels are
-not public). NEI claims are kept in the file but excluded from P/R.
+not public). Items without a TRUE / MISLEADING label (NEI) are left out.
 
 Usage:
-  python prepare_data.py [--datasets scifact,checkcovid,pubhealthtab,pubmedqa,bioasq]
+  python prepare_data.py [--datasets fakehealth,fakehealth_p2,...]   (default: every dataset whose
+                                                                      raw files are present)
+Writes data/processed/<dataset>_binary.jsonl.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ import argparse
 import collections
 import html
 import json
+import random
 import re
 
 from common import DATA_DIR, read_jsonl, write_jsonl
@@ -187,18 +190,29 @@ def fakehealth_rows() -> list[dict]:
     return rows
 
 
-def converted_rows(dataset: str) -> list[dict]:
-    """PubMedQA-L / BioASQ: claims from convert_questions.py, plus the manual fixes
-    (<dataset>_claim_fixes.json: uid -> {claim, reason})."""
+def fakehealth_demo_rows(n_per_label: int = 10) -> list[dict]:
+    """A small random sample of the evaluated FakeHealth stories (same seed every time),
+    to run the whole pipeline in under an hour."""
+    rows = sorted(fakehealth_rows(), key=lambda r: r["uid"])
+    rng = random.Random(0)
+    picked = []
+    for label in ("TRUE", "MISLEADING"):
+        picked += rng.sample([r for r in rows if r["gold"] == label], n_per_label)
+    return [{**r, "dataset": "fakehealth_demo"} for r in picked]
+
+
+def pubmedqa_rows() -> list[dict]:
+    """PubMedQA-L: claims from convert_questions.py, plus the manual fixes
+    (pubmedqa_claim_fixes.json: uid -> {claim, reason})."""
     mapping = {"yes": "TRUE", "no": "MISLEADING", "maybe": "NEI"}
-    fixes_path = INTERIM / f"{dataset}_claim_fixes.json"
+    fixes_path = INTERIM / "pubmedqa_claim_fixes.json"
     fixes = json.loads(fixes_path.read_text()) if fixes_path.exists() else {}
     rows = []
-    for r in read_jsonl(INTERIM / f"{dataset}_claims.jsonl"):
+    for r in read_jsonl(INTERIM / "pubmedqa_claims.jsonl"):
         rows.append(
             {
                 "uid": r["uid"],
-                "dataset": dataset,
+                "dataset": "pubmedqa",
                 "split": "all",
                 "orig_id": r["orig_id"],
                 "claim": fixes[r["uid"]]["claim"] if r["uid"] in fixes else r["claim"],
@@ -241,8 +255,7 @@ LOADERS = {
     "scifact": scifact_rows,
     "checkcovid": checkcovid_rows,
     "pubhealthtab": pubhealthtab_rows,
-    "pubmedqa": lambda: converted_rows("pubmedqa"),
-    "bioasq": lambda: converted_rows("bioasq"),
+    "pubmedqa": pubmedqa_rows,
     "fakehealth": fakehealth_rows,
     # the same stories and uids with prompts 2 and 3 (common.NEWS_GUIDED_TEMPLATE)
     "fakehealth_p2": lambda: [{**r, "dataset": "fakehealth_p2", "evidence_kind": "news_criteria"} for r in fakehealth_rows()],
@@ -250,28 +263,28 @@ LOADERS = {
     # prompts 2 and 3 with a rating per criterion instead of one word (common.NEWS_GRADED_TEMPLATE)
     "fakehealth_g2": lambda: [{**r, "dataset": "fakehealth_g2", "evidence_kind": "news_graded"} for r in fakehealth_rows()],
     "fakehealth_g3": lambda: [{**r, "dataset": "fakehealth_g3", "evidence_kind": "news_graded_feedback"} for r in fakehealth_rows()],
+    "fakehealth_demo": fakehealth_demo_rows,
 }
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--datasets", default=",".join(LOADERS))
+    ap.add_argument("--datasets", default=None, help="comma-separated; default: every dataset whose raw files are present")
     args = ap.parse_args()
     out = DATA_DIR / "processed"
-    for name in args.datasets.split(","):
-        rows = LOADERS[name]()
+    for name in (args.datasets.split(",") if args.datasets else LOADERS):
+        try:
+            rows = LOADERS[name]()
+        except FileNotFoundError as e:
+            if args.datasets:
+                raise
+            print(f"{name}: skipped, {e.filename} not found")
+            continue
         dedup = aggregate_by_text(rows)
-        write_jsonl(out / f"{name}_all.jsonl", dedup)
         binary = [r for r in dedup if r["gold"] in ("TRUE", "MISLEADING")]
         write_jsonl(out / f"{name}_binary.jsonl", binary)
-        print(
-            name,
-            "all:", len(rows),
-            "dedup:", len(dedup),
-            "binary:", len(binary),
-            dict(collections.Counter(r["gold"] for r in dedup)),
-        )
-    print(json.dumps({k: v for k, v in binary[0].items() if k != "evidence"}, ensure_ascii=False))
+        print(name, "rows:", len(rows), "unique:", len(dedup), "labelled:", len(binary),
+              dict(collections.Counter(r["gold"] for r in dedup)))
 
 
 if __name__ == "__main__":

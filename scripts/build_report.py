@@ -3,9 +3,12 @@ J-space outputs. Self-contained HTML: figures are embedded PNGs rendered in a
 light and a dark variant (the page shows the one matching the viewer's theme),
 and every chart has a table next to it.
 
-Narrative text lives in report_text/findings.html and
-report_text/next_steps.html (written after reading the results); this
-script only assembles numbers, figures and examples.
+The text of the FakeHealth pilot report (prompts 1-3) lives in report_text/findings.html
+and report_text/next_steps.html, written after reading the results; it is included when
+the report covers exactly those three datasets. This script assembles numbers, figures
+and examples for any datasets that have results.
+
+Usage: python build_report.py [--datasets fakehealth,fakehealth_p2,fakehealth_p3] [--out results/report/index.html]
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from common import CONDITIONS, RESULTS_DIR, ROOT, read_jsonl, user_message, with_final_verdict
+from common import CONDITIONS, RESULTS_DIR, ROOT, read_jsonl, user_message
 
 TEXT_DIR = ROOT / "report_text"  # hand-written text of the report
 
@@ -32,7 +35,7 @@ COND_ORDER = ["off", "low", "medium", "high"]
 COND_LABEL = {c: c if v["budget"] is None else f"{c}\n({v['budget']:,})" for c, v in CONDITIONS.items()}
 DS_LABEL = {
     "scifact": "SciFact", "checkcovid": "Check-COVID", "pubhealthtab": "PubHealthTab (with table)",
-    "pubmedqa": "PubMedQA-L", "bioasq": "BioASQ-7b", "fakehealth": "FakeHealth, prompt 1 (zero-shot)",
+    "pubmedqa": "PubMedQA-L", "fakehealth": "FakeHealth, prompt 1 (zero-shot)",
     "fakehealth_p2": "FakeHealth, prompt 2 (expert criteria)",
     "fakehealth_p3": "FakeHealth, prompt 3 (criteria + expert notes)",
 }
@@ -213,7 +216,7 @@ def fig_prereason_auc(th, auc: pd.DataFrame, ds: str, n_layers: int = 64):
     for ax, (pos, title) in zip(axes[0], pos_list):
         ax.axvspan(ws0, ws1, color=th["band"], zorder=0, lw=0)
         ax.axhline(0.5, color=th["muted"], lw=0.8)
-        for i, c in enumerate(conds):
+        for c in conds:
             d = auc[(auc.position == pos) & (auc.lens == "jlens") & (auc.target == f"verdict_{c}")]
             d = d[pd.to_numeric(d.layer, errors="coerce").notna()].assign(layer=lambda x: x.layer.astype(int)).sort_values("layer")
             ax.plot(d.layer, d.auc, color=cc(th, c), lw=1.8, label=f"model's final verdict ({c})")
@@ -229,14 +232,14 @@ def fig_prereason_auc(th, auc: pd.DataFrame, ds: str, n_layers: int = 64):
     return fig
 
 
-def fig_trajectory(th, tauc: pd.DataFrame, comm: pd.DataFrame, ds: str):
+def fig_trajectory(th, tauc: pd.DataFrame, comm: pd.DataFrame):
     conds = [c for c in COND_ORDER if c in set(tauc.condition)]
     cols = ["V_pre"] + [f"dec{k}" for k in range(10)] + ["V_answer"]
     labels = ["before"] + [f"{10*k+5}%" for k in range(10)] + ["answer"]
     fig, axes = new_fig(th, 4.0 * (1 + len(conds)), 3.0, ncols=1 + len(conds))
     ax = axes[0, 0]
     ax.axhline(0.5, color=th["muted"], lw=0.8)
-    for i, c in enumerate(conds):
+    for c in conds:
         d = tauc[tauc.condition == c].set_index("point").reindex(cols)
         ax.plot(range(len(cols)), d.auc_verdict, color=cc(th, c), lw=2, label=c)
     ax.set_xticks(range(len(cols)), labels, fontsize=6.5, rotation=45)
@@ -464,7 +467,7 @@ def make_examples(ds: str, tok, n_layers: int = 64) -> str:
     for c in COND_ORDER:
         p = RESULTS_DIR / "generations" / ds / f"{c}.jsonl"
         if p.exists():
-            gens[c] = {r["uid"]: r for r in with_final_verdict(read_jsonl(p))}
+            gens[c] = {r["uid"]: r for r in read_jsonl(p)}
     cond = "high"
     d = cases[(cases.condition == cond) & cases.discordant].copy()
     if d.empty:
@@ -525,7 +528,8 @@ def make_examples(ds: str, tok, n_layers: int = 64) -> str:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--datasets", default=",".join(PROMPTS + ["scifact", "checkcovid", "pubmedqa", "bioasq", "pubhealthtab"]))  # missing ones are skipped
+    ap.add_argument("--datasets", default=",".join(PROMPTS + ["scifact", "checkcovid", "pubmedqa", "pubhealthtab"]),
+                    help="datasets without results are skipped")
     ap.add_argument("--out", default=None)
     ap.add_argument("--results-dir", default=None, help="override (testing)")
     args = ap.parse_args()
@@ -548,9 +552,6 @@ def main():
                 "trans": pd.read_csv(RESULTS_DIR / "metrics" / ds / "transitions.csv"),
                 "feat": pd.read_csv(RESULTS_DIR / "metrics" / ds / "feature_error_rates.csv"),
             }
-            am = RESULTS_DIR / "metrics" / ds / "answer_modes.csv"  # compare_answer_modes.py
-            if am.exists():
-                extras[ds]["answer_modes"] = pd.read_csv(am)
             jr = RESULTS_DIR / "jspace" / ds / "report"
             for name in ("prereason_auc", "discordant_origin", "trajectory_auc", "commitment", "prereason_cases", "discordant_index", "probe_auc", "prereason_status_pct",
                          "prereason_primary_auc", "prereason_flips"):
@@ -558,23 +559,12 @@ def main():
                 if f.exists():
                     extras[ds][name] = pd.read_csv(f)
 
-    # Structured answers per dataset and condition: (answers constrained to TRUE / MISLEADING, all answers)
-    n_structured = {}
-    for ds in summaries:
-        n_structured[ds] = {}
-        for c in COND_ORDER:
-            p = RESULTS_DIR / "generations" / ds / f"{c}.jsonl"
-            if p.exists():
-                modes = [json.loads(line).get("answer_mode") for line in open(p, encoding="utf-8") if line.strip()]
-                n_structured[ds][c] = (sum(m == "choice" for m in modes), len(modes))
-    is_structured = {ds: bool(v) and all(k == n for k, n in v.values()) for ds, v in n_structured.items()}
-    structured = bool(is_structured) and all(is_structured.values())
-    news_only = bool(summaries) and all(ds.startswith("fakehealth") for ds in summaries)
+    pilot = set(summaries) == set(PROMPTS)  # the run the text in report_text/ was written for
     parts = []
     findings = TEXT_DIR / "findings.html"
     next_steps = TEXT_DIR / "next_steps.html"
 
-    if news_only:
+    if pilot:
         parts.append("<header class='read'><div class='kicker'>Misleading health information · Qwen3.6-27B · FakeHealth pilot "
                      "for the team meeting</div>"
                      "<h1>Does reasoning help Qwen3.6-27B spot misleading health news?</h1>"
@@ -588,19 +578,18 @@ def main():
                      "<p class='sub'>Classification of labelled health claims and news stories at four thinking budgets, the "
                      "false-positive / false-negative breakdown, and Jacobian-lens (J-space) readouts of the model's verdict "
                      "before and during reasoning.</p></header>")
-    if findings.exists():
+    if pilot and findings.exists():
         parts.append(findings.read_text())
 
     # ---- setup
     budgets = ", ".join(f"{k} = " + ("no thinking" if v["budget"] is None else f"{v['budget']:,} thinking tokens")
                         for k, v in CONDITIONS.items())
-    pilot = json.loads((RESULTS_DIR / "pilot_thinking_lengths.json").read_text()) if (RESULTS_DIR / "pilot_thinking_lengths.json").exists() else {}
     ds_rows = []
     for ds, s in summaries.items():
         r0 = s.iloc[0]
         ds_rows.append({"dataset": DS_LABEL.get(ds, ds), "items": int(r0.n),
                         "TRUE": int(r0.tn + r0.fp), "MISLEADING": int(r0.tp + r0.fn)})
-    claim_sets = {"scifact", "checkcovid", "pubmedqa", "bioasq"} & set(summaries)
+    claim_sets = {"scifact", "checkcovid", "pubmedqa"} & set(summaries)
     fh = [ds for ds in PROMPTS if ds in summaries]
     parts.append("<h2>Setup</h2><div class='read'>"
                  + ("<p>Each claim is shown on its own (no abstract or evidence) with one instruction: answer exactly "
@@ -608,12 +597,12 @@ def main():
                     "claims without a verdict (NOINFO) are left out. Positive class for precision and recall = MISLEADING, "
                     "so a <b>false positive</b> is a true claim flagged as misleading and a <b>false negative</b> is a "
                     "misleading claim accepted as true.</p>" if claim_sets else "")
-                 + ("<p>PubMedQA-L and BioASQ-7b contain yes/no research questions rather than claims. Each question "
+                 + ("<p>PubMedQA-L contains yes/no research questions rather than claims. Each question "
                     "was rewritten by the same model (thinking off, greedy decoding, a fixed instruction and examples) as "
                     "the sentence that states the \"yes\" answer, then checked automatically, by a same-model judgement "
                     "and by hand (22 of the 1,000 PubMedQA-L rewrites were corrected). yes → TRUE, no → MISLEADING; "
                     "maybe is left out. The label is how one article answered its own question.</p>"
-                    if {"pubmedqa", "bioasq"} & set(summaries) else "")
+                    if "pubmedqa" in summaries else "")
                  + ("<p>PubHealthTab is the exception to the closed-book set-up. Crowd workers rewrote each of its claims "
                     "to fit one table, so the model sees the claim, then the table (page title, caption and the table's "
                     "HTML structure), and is asked whether the claim is TRUE or MISLEADING based on the table. "
@@ -648,25 +637,11 @@ def main():
                  + f"<p>Qwen3.6 only has thinking on/off (its model card and chat template offer no reasoning-effort "
                  f"setting), so the reasoning levels are thinking budgets set by the team: {html.escape(budgets)}. When a "
                  "budget runs out, Qwen's documented early-stop text closes the thinking and the model answers. "
-                 + (f"In a 40-claim SciFact pilot, unconstrained thinking had a median of {pilot.get('median', float('nan')):.0f} "
-                    f"tokens (10th–90th percentile {pilot.get('p10', float('nan')):.0f}–{pilot.get('p90', float('nan')):.0f}). "
-                    if "scifact" in summaries and pilot else "")
-                 + "The tables in section 1 give the median thinking length and the share of traces that hit each budget. "
+                 "The tables in section 1 give the median thinking length and the share of traces that hit each budget. "
                  "Sampling uses the model-card defaults; one sample per item and condition.</p>"
-                 + ("<p>The answer is generated with structured output: after the thinking, decoding is constrained to "
-                    "exactly one of the two words TRUE and MISLEADING (vLLM structured outputs), so every run ends in a "
-                    "label. "
-                    + ("All numbers come from a run made from scratch this way. A first run let the model answer "
-                       "freely and parsed the answer; when a budget cut the thinking short, the model sometimes kept "
-                       "reasoning after <code>&lt;/think&gt;</code> instead of answering. The robustness table under "
-                       "section 1 compares this run with the first one."
-                       if any("run1_accuracy" in e.get("answer_modes", {}) for e in extras.values()) else
-                       "Every answer on this page is one of the two words.")
-                    + "</p></div>" if structured else
-                    "<p>When a budget cuts the thinking short, the model sometimes keeps reasoning after <code>&lt;/think&gt;</code> "
-                    "instead of answering with one word. Such answers count as MISLEADING when they say FALSE (the prompt's "
-                    "definition of MISLEADING); otherwise the verdict is the more likely of the two label tokens at the first "
-                    "answer position. The robustness table under section 1 shows the comparison does not depend on this rule.</p></div>"))
+                 "<p>The answer is generated with structured output: after the thinking, decoding is constrained to "
+                 "exactly one of the two words TRUE and MISLEADING (vLLM structured outputs), so every run ends in a "
+                 "label. Every answer on this page is one of the two words.</p></div>")
     if ds_rows:
         parts.append(table(pd.DataFrame(ds_rows)))
 
@@ -720,18 +695,14 @@ def main():
         for ds, s in summaries.items():
             rows = []
             for _, r in s.iterrows():
-                no_label = int(r.get("n_synonym", 0) + r.get("n_fallback", 0))
-                row = {
+                rows.append({
                     "condition": r.condition, "n": int(r.tp + r.fp + r.fn + r.tn),
                     "precision": ci(r, "precision"), "recall": ci(r, "recall"), "F1": ci(r, "f1"),
                     "accuracy": ci(r, "accuracy"), "macro-F1": f"{r.macro_f1:.3f}",
                     "flagged MISLEADING": f"{r.pred_misleading_rate:.0%}",
                     "thinking tokens (median)": f"{r.think_tokens_median:.0f}",
                     "hit budget": f"{r.budget_hit_rate:.0%}",
-                }
-                if not is_structured.get(ds):  # structured answers always carry a label
-                    row["answer without TRUE/MISLEADING"] = f"{no_label} ({int(r.get('n_synonym', 0))} said FALSE)" if no_label else "0"
-                rows.append(row)
+                })
             parts.append(f"<h3>{DS_LABEL.get(ds, ds)}</h3>")
             parts.append(table(pd.DataFrame(rows), raw=("precision", "recall", "F1", "accuracy")))
             mc = extras[ds]["mcnemar"].copy()
@@ -740,50 +711,11 @@ def main():
             mc.columns = ["pair", "accuracy A", "accuracy B", "only A right", "only B right", "McNemar p"]
             parts.append(f"<p class='sub'>Paired comparison on the same {unit(ds)} (exact McNemar test):</p>")
             parts.append(table(mc, {"accuracy A": "{:.3f}", "accuracy B": "{:.3f}", "McNemar p": "{:.3g}"}))
-            am = extras[ds].get("answer_modes")
-            if am is not None or is_structured.get(ds):
-                k_n = (am.set_index("condition").reindex(s.condition)[["main_structured", "n"]].itertuples(index=False, name=None)
-                       if am is not None else [n_structured[ds].get(c, (0, 0)) for c in s.condition])
-                sens = pd.DataFrame({
-                    "condition": s.condition.values,
-                    "structured answers": [f"{int(k)} of {int(n)}" for k, n in k_n],
-                    "accuracy": s.accuracy.values,
-                    "accuracy (more likely label)": s.accuracy_argmax.values,
-                })
-                note = ("<p class='sub'>Robustness: the more likely of the two label tokens instead of the sampled "
-                        "answer.</p>")
-                if am is not None:
-                    am = am.set_index("condition").reindex(s.condition)
-                if am is not None and "run1_accuracy" in am:
-                    na = lambda x: pd.isna(x)  # noqa: E731  conditions run 1 ran with another budget
-                    n_unlab = am.format_changed_synonym + am.format_changed_fallback + am.format_changed_none
-                    sens["run 1"] = am.run1_accuracy.values
-                    sens["run 1, free-form answers"] = am.free_accuracy.values
-                    sens["answers that differ from run 1"] = ["–" if na(x) else str(int(x)) for x in am.rerun_changed]
-                    sens["traces identical to run 1"] = ["–" if na(t) else ("no thinking" if c == "off" else f"{int(t)} of {int(n)}")
-                                                         for c, t, n in zip(s.condition, am.rerun_same_trace, am.n)]
-                    sens["run 1: answers changed by the format"] = ["–" if na(c) else f"{int(c)} ({int(u)} had no label)"
-                                                                    for c, u in zip(am.format_changed, n_unlab)]
-                    note = ("<p class='sub'>Robustness. The more likely of the two label tokens instead of the sampled "
-                            "answer; and run 1, made with the same prompts and per-request seeds, whose free-form answers "
-                            "were parsed (an answer without a label took the more likely label token) and later redone "
-                            "with structured output on the same thinking. Run 1 used budgets of 256 and 512 thinking "
-                            "tokens for low and medium, so only off and high are compared with it. The server's sampling "
-                            "is not bitwise reproducible, so some traces of this run differ from run 1:</p>")
-                parts.append(note)
-                parts.append(table(sens, {c: "{:.3f}" for c in ("accuracy", "accuracy (more likely label)", "run 1",
-                                                                "run 1, free-form answers")}))
-            elif "accuracy_argmax" in s:
-                sens = pd.DataFrame({
-                    "condition": s.condition,
-                    "accuracy (main)": s.accuracy, "accuracy (labelled answers only)": s.accuracy_parsed_only,
-                    "accuracy (more likely label)": s.accuracy_argmax,
-                    "precision (more likely label)": s.precision_argmax, "recall (more likely label)": s.recall_argmax,
-                    "FP / FN (more likely label)": [f"{int(a)} / {int(b)}" for a, b in zip(s.fp_argmax, s.fn_argmax)],
-                })
-                parts.append("<p class='sub'>Robustness of the comparison: dropping answers that contained no label, or "
-                             "replacing every sampled answer with the more likely of the two label tokens:</p>")
-                parts.append(table(sens, {c: "{:.3f}" for c in sens.columns if c not in ("condition", "FP / FN (more likely label)")}))
+            sens = pd.DataFrame({"condition": s.condition.values, "accuracy": s.accuracy.values,
+                                 "accuracy (more likely label)": s.accuracy_argmax.values})
+            parts.append("<p class='sub'>Robustness: the more likely of the two label tokens instead of the sampled "
+                         "answer.</p>")
+            parts.append(table(sens, {c: "{:.3f}" for c in ("accuracy", "accuracy (more likely label)")}))
             mdir = RESULTS_DIR / "metrics" / ds
             conds_ds = list(s.condition)
 
@@ -1002,7 +934,7 @@ def main():
                              f"TP and FN are MISLEADING {unit(ds)}.</p>")
                 parts.append(table(sp, {c: "{:.0f}" for c in ("TN", "FP", "TP", "FN") if c in sp.columns}))
             if "trajectory_auc" in e and "commitment" in e:
-                parts.append(figure(both(fig_trajectory, e["trajectory_auc"], e["commitment"], ds), "verdict score along the reasoning",
+                parts.append(figure(both(fig_trajectory, e["trajectory_auc"], e["commitment"]), "verdict score along the reasoning",
                                     "Left: AUC of V for the final verdict at the last prompt token, in each tenth of the thinking, "
                                     "and right before the answer. Right panels: mean V (±1 s.e.) for wrong vs right outputs."))
                 cm = e["commitment"].dropna(subset=["jspace_commit_frac"])
@@ -1033,10 +965,7 @@ def main():
                 parts.append(f"<p class='sub'>One J-space page per discordant output ({n_pages} pages: verdict trajectory, "
                              f"layer × position grid of top J-lens tokens, top-10 tokens before reasoning, full thinking text) "
                              f"is in <code>results/jspace/{ds}/report/index.html</code> on the workstation.</p>")
-    examples = TEXT_DIR / "examples.html"  # optional hand-picked examples
-    if examples.exists():
-        parts.append(examples.read_text())
-    if next_steps.exists():
+    if pilot and next_steps.exists():
         parts.append(next_steps.read_text())
 
     doc = ("<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"

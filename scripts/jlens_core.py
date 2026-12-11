@@ -38,7 +38,6 @@ class LensModel:
     final_norm: nn.Module
     lm_head: nn.Module
     n_layers: int
-    d_model: int
 
     @property
     def device(self) -> torch.device:
@@ -64,7 +63,6 @@ def wrap_hf(hf_model: nn.Module, tokenizer) -> LensModel:
                 final_norm=text.norm,
                 lm_head=hf_model.lm_head,
                 n_layers=cfg.num_hidden_layers,
-                d_model=cfg.hidden_size,
             )
     raise ValueError(f"could not find the text decoder in {type(hf_model).__name__}")
 
@@ -78,10 +76,6 @@ class JLens:
             raise ValueError(f"{path}: not a lens file (keys {sorted(ckpt)})")
         self.name = name
         self.J = {int(l): J.to(device=device, dtype=torch.float16) for l, J in ckpt["J"].items()}
-        self.source_layers = sorted(self.J)
-        self.d_model = int(ckpt["d_model"])
-        self.n_prompts = ckpt.get("n_prompts")
-        self.provenance = ckpt.get("provenance")
 
     def transport(self, h: torch.Tensor, layer: int) -> torch.Tensor:
         return h.float() @ self.J[layer].float().T
@@ -92,10 +86,7 @@ class IdentityLens:
 
     name = "logitlens"
 
-    def __init__(self, n_layers: int):
-        self.source_layers = list(range(n_layers - 1))
-
-    def transport(self, h: torch.Tensor, layer: int) -> torch.Tensor:
+    def transport(self, h: torch.Tensor, _layer: int) -> torch.Tensor:
         return h.float()
 
 
@@ -109,7 +100,7 @@ def capture_residuals(model: LensModel, input_ids: list[int] | torch.Tensor) -> 
     handles = []
 
     def make_hook(i):
-        def hook(module, inputs, output):
+        def hook(_module, _inputs, output):
             t = output if torch.is_tensor(output) else output[0]
             acts[i] = t[0].detach()
 
@@ -139,8 +130,3 @@ def selected_logits(model: LensModel, x_normed: torch.Tensor, token_ids: torch.T
 def full_logits(model: LensModel, x_normed: torch.Tensor) -> torch.Tensor:
     return model.lm_head(x_normed).float()
 
-
-def ranks_of(logits: torch.Tensor, token_ids: torch.Tensor) -> torch.Tensor:
-    """Full-vocab rank (0 = top) of each token in ``token_ids`` at every row."""
-    target = logits[:, token_ids]  # [T, n]
-    return (logits.unsqueeze(1) > target.unsqueeze(2)).sum(-1)  # [T, n]

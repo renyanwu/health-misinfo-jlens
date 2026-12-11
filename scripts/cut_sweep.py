@@ -24,8 +24,8 @@ from pathlib import Path
 
 from transformers import AutoTokenizer
 
-from common import CONDITIONS, MODEL_DIR, RESULTS_DIR, SAMPLING_THINK, THINK_END_ID, parse_verdict, read_jsonl
-from generate import ANSWER_CHOICES, ANSWER_MAX_TOKENS, TOP_LOGPROBS, Runner, first_token_label_probs, parse_token_ids, seed_for
+from common import CONDITIONS, MODEL_DIR, RESULTS_DIR, SAMPLING_THINK, THINK_END_ID, read_jsonl
+from generate import ANSWER_CHOICES, ANSWER_MAX_TOKENS, TOP_LOGPROBS, Runner, first_token_label_probs, seed_for
 
 FRACTIONS = [i / 10 for i in range(10)]
 LOW_BUDGET = CONDITIONS["low"]["budget"]
@@ -39,7 +39,7 @@ def stops(n: int) -> list[tuple[str, int]]:
     return sorted(pts, key=lambda p: p[1])
 
 
-async def run_story(runner: Runner, rec: dict, done: set, out, lock: asyncio.Lock) -> int:
+async def run_story(runner: Runner, rec: dict, done: set, out) -> int:
     think = rec["think_ids"][:-1]  # without the closing </think>
     n_new = 0
     async with runner.sem:
@@ -55,22 +55,23 @@ async def run_story(runner: Runner, rec: dict, done: set, out, lock: asyncio.Loc
                 **SAMPLING_THINK,
             )
             c = r["choices"][0]
-            text = runner.tok.decode(parse_token_ids(c), skip_special_tokens=True)
+            _, text = runner.decode_answer(c)
+            if text not in ANSWER_CHOICES:
+                raise RuntimeError(f"answer of {rec['uid']} at {label} is not one label: {text!r}")
             row = {"uid": rec["uid"], "dataset": rec["dataset"], "gold": rec["gold"], "point": label, "k": k,
-                   "n_think": len(think), "answer_text": text, "verdict": parse_verdict(text),
+                   "n_think": len(think), "answer_text": text, "verdict": text,
                    "answer_finish": c.get("finish_reason"), "full_verdict": rec["verdict"],
                    **{a: b for a, b in first_token_label_probs(c, runner.tok).items() if a != "first_top"}}
-            async with lock:
-                out.write(json.dumps(row) + "\n")
-                out.flush()
+            out.write(json.dumps(row) + "\n")
+            out.flush()
             n_new += 1
     return n_new
 
 
 async def main_async(args) -> None:
     tok = AutoTokenizer.from_pretrained(MODEL_DIR)
-    runner = Runner(args.base_url, args.model, tok, args.concurrency, structured=True)
-    lock = asyncio.Lock()
+    runner = Runner(args.base_url, args.model, tok, args.concurrency)
+    n_failed = 0
     for ds in args.datasets.split(","):
         recs = {}
         for r in read_jsonl(RESULTS_DIR / "generations" / ds / "high.jsonl"):
@@ -85,16 +86,19 @@ async def main_async(args) -> None:
         print(f"{ds}: {len(recs)} uncut high traces, {len(done)} points already done", flush=True)
         t0, n_done, n_rows = time.time(), 0, 0
         with open(path, "a", encoding="utf-8") as out:
-            tasks = [asyncio.create_task(run_story(runner, r, done, out, lock)) for r in recs]
+            tasks = [asyncio.create_task(run_story(runner, r, done, out)) for r in recs]
             for fut in asyncio.as_completed(tasks):
                 try:
                     n_rows += await fut
                 except Exception as e:  # keep going; missing points are filled on rerun
+                    n_failed += 1
                     print("story failed:", repr(e)[:300], flush=True)
                 n_done += 1
                 if n_done % args.log_every == 0 or n_done == len(recs):
                     print(f"[{ds} {n_done}/{len(recs)}] {(time.time() - t0) / 60:.1f} min, {n_rows} new points", flush=True)
     await runner.client.aclose()
+    if n_failed:
+        raise SystemExit(f"{n_failed} stories failed; run again to fill the missing points")
 
 
 def main() -> None:

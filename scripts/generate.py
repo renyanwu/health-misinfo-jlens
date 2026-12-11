@@ -1,29 +1,26 @@
-"""Run the health claims through Qwen3.6-27B (served by vLLM) under each
-reasoning condition and store full transcripts (token ids included) so the
-J-lens analysis can replay exactly the same sequences.
+"""Run the items through Qwen3.6-27B (served by vLLM) at each reasoning level and store
+full transcripts (token ids included), so the J-lens analysis can replay exactly the same
+sequences.
 
-Reasoning levels are implemented with budget forcing on the thinking block:
-  stage 1: generate thinking (stop at </think>, max_tokens = budget)
-           - finished naturally   -> append "\\n\\n"
-           - budget exhausted     -> append Qwen's early-stop text (closes </think>)
-  stage 2: generate the final answer from prompt + thinking (+ suffix),
-           with top-20 logprobs for the answer tokens.
-"off" uses enable_thinking=False (empty think block) and a single call.
+Reasoning levels are thinking budgets (budget forcing on the thinking block):
+  stage 1: generate the thinking (stop at </think>, max_tokens = budget)
+           - finished on its own -> append "\\n\\n"
+           - budget exhausted    -> append Qwen's early-stop text (closes </think>)
+  stage 2: generate the answer from prompt + thinking (+ suffix).
+"off" uses enable_thinking=False (an empty think block) and only stage 2.
 
---structured constrains the answer to one of ANSWER_CHOICES (vLLM structured
-outputs). The server runs the qwen3 reasoning parser, so the constraint starts
-after </think>, which every stage-2 prompt already contains.
-Rows of a graded kind (common.GRADED_KINDS) are answered with one JSON object
-(common.GRADE_SCHEMA: a rating per criterion and the overall verdict); their
-"verdict" is counted from the ratings (common.grades_verdict), the model's own
-overall verdict is kept in "overall".
---reanswer-from redoes only stage 2 for stored runs (same prompt, thinking,
-suffix and seed); the earlier answer is kept in the free_* fields.
+The answer is always a structured output (vLLM structured outputs; the server runs the
+qwen3 reasoning parser, so the constraint starts after </think>, which every stage-2
+prompt already contains):
+  - one of the two labels, with the top-20 logprobs of its first token (p_misleading);
+  - for rows of a graded kind (common.GRADED_KINDS), one JSON object (common.GRADE_SCHEMA)
+    with a rating per criterion and the overall verdict. Their "verdict" is counted from
+    the ratings (common.grades_verdict); the model's own overall verdict is kept in "overall".
+
+Finished items are skipped, so an interrupted run can simply be started again.
 
 Usage:
-  python generate.py --dataset scifact --conditions off,low,medium,high
-  python generate.py --dataset scifact --structured \\
-      --reanswer-from ../results/generations_freeform/scifact
+  python generate.py --dataset fakehealth --conditions off,low,medium,high
 """
 
 from __future__ import annotations
@@ -50,6 +47,7 @@ from common import (
     GRADE_SCHEMA,
     GRADED_KINDS,
     IM_END_ID,
+    LABELS,
     MODEL_DIR,
     RESULTS_DIR,
     SAMPLING_NOTHINK,
@@ -57,19 +55,14 @@ from common import (
     THINK_END_ID,
     grades_stars,
     grades_verdict,
-    parse_verdict,
     prompt_ids,
     read_jsonl,
-    resolve_verdict,
 )
 
-ANSWER_MAX_TOKENS = 24  # free-form answers; a structured answer ends after its label
-ANSWER_CHOICES = ["TRUE", "MISLEADING"]
-GRADE_MAX_TOKENS = 400  # the JSON object takes about 120 tokens; a cut answer is retried, never kept
+ANSWER_CHOICES = list(LABELS)
+ANSWER_MAX_TOKENS = 24  # a label takes a few tokens; the constraint ends the answer after it
+GRADE_MAX_TOKENS = 400  # the JSON object takes about 150 tokens; a cut answer is retried, never kept
 TOP_LOGPROBS = 20
-# Fields written by stage 2, replaced when the answer is redone.
-ANSWER_KEYS = ("answer_ids", "answer_text", "verdict", "answer_mode", "answer_finish",
-               "p_true_tok", "p_mis_tok", "p_misleading", "first_top", "seconds")
 
 
 def seed_for(uid: str, condition: str, stage: int) -> int:
@@ -121,11 +114,10 @@ def first_token_label_probs(choice: dict, tokenizer) -> dict:
 
 
 class Runner:
-    def __init__(self, base_url: str, model: str, tokenizer, concurrency: int, structured: bool = False):
+    def __init__(self, base_url: str, model: str, tokenizer, concurrency: int):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.tok = tokenizer
-        self.structured = structured
         self.sem = asyncio.Semaphore(concurrency)
         # httpx defaults to 100 pooled connections, which silently caps concurrency.
         self.client = httpx.AsyncClient(
@@ -149,11 +141,14 @@ class Runner:
                 r = await self.client.post(f"{self.base_url}/v1/completions", json=body)
                 r.raise_for_status()
                 return r.json()
-            except (httpx.HTTPError, json.JSONDecodeError) as e:
+            except (httpx.HTTPError, json.JSONDecodeError):
                 if attempt == 4:
                     raise
                 await asyncio.sleep(5 * (attempt + 1) + random.random())
-                last = e  # noqa: F841
+
+    def decode_answer(self, choice: dict) -> tuple[list[int], str]:
+        ids = parse_token_ids(choice)
+        return ids, self.tok.decode([t for t in ids if t not in (IM_END_ID, ENDOFTEXT_ID)])
 
     async def run_one(self, claim: dict, condition: str) -> dict:
         cfg = CONDITIONS[condition]
@@ -200,33 +195,31 @@ class Runner:
                     think_text=self.tok.decode(think_ids),
                 )
             rec.update(think_ids=think_ids, suffix_ids=suffix_ids)
-            if claim.get("evidence_kind") in GRADED_KINDS:
-                rec.update(await self.answer_grades(p_ids + think_ids + suffix_ids, uid, condition))
-            else:
-                rec.update(await self.answer(p_ids + think_ids + suffix_ids, uid, condition))
+            answer = self.answer_grades if claim.get("evidence_kind") in GRADED_KINDS else self.answer
+            rec.update(await answer(p_ids + think_ids + suffix_ids, uid, condition))
             rec["seconds"] = round(time.time() - t0, 2)
             return rec
 
     async def answer(self, prefix: list[int], uid: str, condition: str) -> dict:
-        """Stage 2: the final answer after the closed think block."""
+        """Stage 2: one of the two labels, after the closed think block."""
         sampling = SAMPLING_THINK if CONDITIONS[condition]["thinking"] else SAMPLING_NOTHINK
-        extra = {"structured_outputs": {"choice": ANSWER_CHOICES}} if self.structured else {}
         r2 = await self.complete(
             prefix,
             max_tokens=ANSWER_MAX_TOKENS,
             logprobs=TOP_LOGPROBS,
             seed=seed_for(uid, condition, 2),
+            structured_outputs={"choice": ANSWER_CHOICES},
             **sampling,
-            **extra,
         )
         c2 = r2["choices"][0]
-        ans_ids = parse_token_ids(c2)
-        ans_text = self.tok.decode([t for t in ans_ids if t not in (IM_END_ID, ENDOFTEXT_ID)])
+        ans_ids, ans_text = self.decode_answer(c2)
+        if ans_text not in ANSWER_CHOICES or c2.get("finish_reason") != "stop":
+            raise RuntimeError(f"answer of {uid} ({condition}) is not one label: {ans_text!r}")
         return {
             "answer_ids": ans_ids,
             "answer_text": ans_text,
-            "verdict": parse_verdict(ans_text),
-            "answer_mode": "choice" if self.structured else "free",
+            "verdict": ans_text,
+            "answer_mode": "choice",
             "answer_finish": c2.get("finish_reason"),
             **first_token_label_probs(c2, self.tok),
         }
@@ -245,8 +238,7 @@ class Runner:
                 **sampling,
             )
             c2 = r2["choices"][0]
-            ans_ids = parse_token_ids(c2)
-            ans_text = self.tok.decode([t for t in ans_ids if t not in (IM_END_ID, ENDOFTEXT_ID)])
+            ans_ids, ans_text = self.decode_answer(c2)
             try:
                 grades = json.loads(ans_text)
             except json.JSONDecodeError:
@@ -265,37 +257,18 @@ class Runner:
                 }
         raise RuntimeError(f"no complete JSON answer for {uid} ({condition})")
 
-    async def reanswer_one(self, old: dict) -> dict:
-        """Stage 2 again for a stored run; the earlier answer goes to the free_* fields."""
-        t0 = time.time()
-        prefix = old["prompt_ids"] + old.get("think_ids", []) + old.get("suffix_ids", [])
-        async with self.sem:
-            new = await self.answer(prefix, old["uid"], old["condition"])
-        verdict, source = resolve_verdict(old)
-        rec = {k: v for k, v in old.items() if k not in ANSWER_KEYS}
-        rec.update(new)
-        rec.update(
-            free_answer_text=old.get("answer_text"),
-            free_verdict=verdict,
-            free_verdict_source=source,
-            free_p_misleading=old.get("p_misleading"),
-            seconds=round(time.time() - t0, 2),
-        )
-        return rec
-
 
 async def main_async(args) -> None:
     tok = AutoTokenizer.from_pretrained(MODEL_DIR)
-    claims = read_jsonl(DATA_DIR / "processed" / f"{args.dataset}_{args.subset}.jsonl")
+    claims = read_jsonl(DATA_DIR / "processed" / f"{args.dataset}_binary.jsonl")
     if args.limit:
-        rng = random.Random(args.sample_seed)
-        claims = rng.sample(claims, min(args.limit, len(claims)))
+        claims = random.Random(args.sample_seed).sample(claims, min(args.limit, len(claims)))
     for name, budget in (args.budget or {}).items():
         CONDITIONS[name]["budget"] = budget
     out_dir = Path(args.out_dir) if args.out_dir else RESULTS_DIR / "generations" / args.dataset
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    runner = Runner(args.base_url, args.model, tok, args.concurrency, structured=args.structured)
+    runner = Runner(args.base_url, args.model, tok, args.concurrency)
     conditions = args.conditions.split(",")
     files, done = {}, {}
     for c in conditions:
@@ -305,68 +278,49 @@ async def main_async(args) -> None:
 
     # Longest jobs first keeps the batch full at the end of the run.
     order = sorted(conditions, key=lambda c: -(CONDITIONS[c]["budget"] or 0))
-    if args.reanswer_from:
-        src = Path(args.reanswer_from)
-        if src.resolve() == out_dir.resolve():
-            raise SystemExit("--reanswer-from must not be the output directory")
-        jobs = []
-        for c in order:
-            stored = {}
-            for r in read_jsonl(src / f"{c}.jsonl"):
-                stored.setdefault(r["uid"], r)  # first record per uid, as the analyses use
-            jobs += [(r, c) for uid, r in stored.items() if uid not in done[c]]
-        print(f"{len(jobs)} answers to redo from {src}, skipping done ones", flush=True)
-        run = lambda r, c: runner.reanswer_one(r)  # noqa: E731
-    else:
-        jobs = [(cl, c) for c in order for cl in claims if cl["uid"] not in done[c]]
-        print(f"{len(jobs)} jobs ({len(claims)} claims x {conditions}), skipping done ones", flush=True)
-        run = runner.run_one
+    jobs = [(cl, c) for c in order for cl in claims if cl["uid"] not in done[c]]
+    print(f"{len(jobs)} jobs ({len(claims)} items x {conditions}), finished ones skipped", flush=True)
 
     t0 = time.time()
-    n_done, n_tokens = 0, 0
-    tasks = [asyncio.create_task(run(x, c)) for x, c in jobs]
+    n_done, n_failed, n_tokens = 0, 0, 0
+    tasks = [asyncio.create_task(runner.run_one(cl, c)) for cl, c in jobs]
     for fut in asyncio.as_completed(tasks):
         try:
             rec = await fut
         except Exception as e:  # keep going; failed jobs are retried on rerun
+            n_failed += 1
             print("job failed:", repr(e)[:300], flush=True)
             continue
         files[rec["condition"]].write(json.dumps(rec, ensure_ascii=False) + "\n")
         files[rec["condition"]].flush()
         n_done += 1
-        n_tokens += len(rec["answer_ids"]) + (0 if args.reanswer_from else rec.get("n_think_tokens", 0))
+        n_tokens += len(rec["answer_ids"]) + rec.get("n_think_tokens", 0)
         if n_done % args.log_every == 0 or n_done == len(jobs):
             el = time.time() - t0
-            print(
-                f"[{n_done}/{len(jobs)}] {el/60:.1f} min, {n_tokens/el:.0f} gen tok/s",
-                flush=True,
-            )
+            print(f"[{n_done}/{len(jobs)}] {el/60:.1f} min, {n_tokens/el:.0f} gen tok/s", flush=True)
     for f in files.values():
         f.close()
     await runner.client.aclose()
+    if n_failed:
+        raise SystemExit(f"{n_failed} of {len(jobs)} jobs failed; run again to retry them")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dataset", default="scifact")
-    ap.add_argument("--subset", default="binary")
+    ap.add_argument("--dataset", required=True)
     ap.add_argument("--conditions", default="off,low,medium,high")
-    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--limit", type=int, default=0, help="random sample of this many items (testing)")
     ap.add_argument("--sample-seed", type=int, default=0)
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
     ap.add_argument("--model", default="qwen3.6-27b")
-    ap.add_argument("--concurrency", type=int, default=64)
+    ap.add_argument("--concurrency", type=int, default=32)
     ap.add_argument("--out-dir", default=None)
     ap.add_argument("--log-every", type=int, default=25)
-    ap.add_argument("--structured", action="store_true",
-                    help="constrain the answer to one of ANSWER_CHOICES (vLLM structured outputs)")
-    ap.add_argument("--reanswer-from", default=None,
-                    help="redo only the answer step for the runs stored in this directory")
     ap.add_argument(
         "--budget",
         type=lambda s: {k: int(v) for k, v in (kv.split("=") for kv in s.split(","))},
         default=None,
-        help="override budgets, e.g. low=256,medium=1024",
+        help="override thinking budgets, e.g. low=256,medium=1024",
     )
     asyncio.run(main_async(ap.parse_args()))
 
