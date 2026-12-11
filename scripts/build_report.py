@@ -38,6 +38,7 @@ DS_LABEL = {
     "pubmedqa": "PubMedQA-L", "fakehealth": "FakeHealth, prompt 1 (zero-shot)",
     "fakehealth_p2": "FakeHealth, prompt 2 (expert criteria)",
     "fakehealth_p3": "FakeHealth, prompt 3 (criteria + expert notes)",
+    "fakehealth_demo": "FakeHealth, 20-story demo (prompt 1)",
 }
 PROMPTS = ["fakehealth", "fakehealth_p2", "fakehealth_p3"]  # the same stories with prompts 1-3
 PROMPT_SHORT = {"fakehealth": "prompt 1\nzero-shot", "fakehealth_p2": "prompt 2\n+ criteria", "fakehealth_p3": "prompt 3\n+ expert notes"}
@@ -627,7 +628,7 @@ def main():
                     "is a well-rated story flagged as misleading and a <b>false negative</b> is a poorly rated story "
                     "accepted as true. The labels rate the reporting, not whether one claim is true"
                     + (", so these numbers are not comparable with the claim datasets." if claim_sets else ".") + "</p>"
-                    if fh else "")
+                    if any(ds.startswith("fakehealth") for ds in summaries) else "")
                  + ("<p>Prompts 2 and 3 follow Singla et al. (2025), who gave GPT-4 and Gemini 1.5 Pro the HealthRelease "
                     "press releases of FakeHealth with no guidance (prompt 1), with the reviewers' criteria (prompt 2), and "
                     "with the criteria plus model-written summaries of the reviewers' notes on releases that failed them "
@@ -767,7 +768,7 @@ def main():
                          f"{pe['wrong_in_none']} are never wrong; {pe['right_only_off']} are right only without thinking; "
                          f"{pe['wrong_only_off']} are wrong only without thinking.</p>")
             tr = extras[ds]["trans"]
-            tr = tr[tr.status_from != tr.status_to] if tr is not None else []
+            tr = tr[(tr.status_from != tr.status_to) & (tr.n > 0)] if tr is not None else []
             if len(tr):
                 piv = tr.assign(step=tr["from"] + " → " + tr["to"], change=tr.status_from + " → " + tr.status_to)
                 piv = piv.pivot_table(index="change", columns="step", values="n", aggfunc="sum", fill_value=0)

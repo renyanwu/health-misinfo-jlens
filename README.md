@@ -120,7 +120,7 @@ Only FakeHealth is needed for the experiments below: `git clone https://github.c
 
 **PDF reports** need Chrome or Chromium and the Noto fonts (Noto Sans, Noto Serif, Noto Sans CJK).
 
-## Quick check (about an hour)
+## Quick check (about 45 minutes)
 
 Runs the whole pipeline on 20 stories, to confirm that everything is installed:
 
@@ -140,7 +140,7 @@ Progress is written to `logs/pipeline.log`; the results are in `results/metrics/
 cd scripts
 python prepare_data.py --datasets fakehealth,fakehealth_p2,fakehealth_p3,fakehealth_g2,fakehealth_g3
 
-# prompts 1-3: generation at four levels, metrics, J-lens readouts, J-space report (about 1.5 days each)
+# prompts 1-3: generation at four levels, metrics, J-lens readouts, J-space report (about a day each)
 ../pipelines/run_pipeline.sh fakehealth fakehealth_p2 fakehealth_p3
 python compare_prompts.py
 python verdict_timeline.py
