@@ -2,28 +2,30 @@
 
 Two modes:
 
-  prompt       For every claim: run the thinking prompt (ends in "<think>\\n",
+  prompt       For every item: run the thinking prompt (ends in "<think>\\n",
                i.e. the state *before any reasoning*) and the no-thinking prompt
                (ends in "</think>\\n\\n", the state right before a direct answer).
-               Store verdict-concept lens scores at the claim span and the last
-               prompt positions, for every layer and lens, plus top-k J-lens
-               tokens at the last positions.
+               Store the verdict scores at the claim span and the last prompt
+               positions, for every layer and lens, the top-k J-lens tokens at the
+               last positions, and the raw residual at a few positions (for the
+               linear probe of jspace_report.py).
 
-  transcripts  For selected (claim, condition) runs (all discordant + matched
-               concordant controls): replay prompt + thinking + answer and store
-               verdict-concept lens scores at every position and layer, plus
-               top-k tokens on a strided grid for visualisation.
+  transcripts  For selected (item, condition) runs (every wrong output + matched
+               right ones): replay prompt + thinking + answer and store the verdict
+               scores at every position and layer, plus top-k J-lens tokens on a
+               strided grid for the per-output pages.
 
-Scores per (position, layer) follow the paper's A.21 recipe (mean lens logit of
-target words; control words give the baseline). Groups (see GROUPS):
-  F_core/T_core  mean logit over pre-registered core verdict words
-  F_all/T_all    logsumexp over all single-token variants (robustness)
-  lab_M/lab_T    logsumexp over the first answer-label tokens ("M"/" MIS", "TRUE"/" TRUE")
-  ctrl           mean logit over ~100 neutral control words
-Differences of logits equal differences of log-probs (the softmax normaliser
-cancels), so no full-vocab pass is needed for the scores.
+Scores per (position, layer) follow the paper's A.21 recipe: the mean lens logit of
+the MISLEADING-type core words (F_core) and of the TRUE-type core words (T_core).
+Their difference is the verdict score V of jspace_report.py; differences of logits
+equal differences of log-probs, so no full-vocabulary pass is needed.
 
-Statistics/plots/HTML are produced by jspace_report.py from these files.
+The Hugging Face copy of the model is loaded here, so the vLLM server must be stopped
+first (the two do not fit in memory together).
+
+Usage:
+  python jspace_extract.py prompt --dataset fakehealth
+  python jspace_extract.py transcripts --dataset fakehealth --lenses jlens
 """
 
 from __future__ import annotations
@@ -37,57 +39,35 @@ from pathlib import Path
 import torch
 from transformers import AutoModelForImageTextToText, AutoTokenizer
 
-from common import MODEL_DIR, RESULTS_DIR, prompt_ids, read_jsonl, with_final_verdict
-from jlens_core import (
-    IdentityLens,
-    JLens,
-    capture_residuals,
-    full_logits,
-    normed,
-    selected_logits,
-    wrap_hf,
-)
+from common import DATA_DIR, MODEL_DIR, RESULTS_DIR, ROOT, prompt_ids, read_jsonl
+from jlens_core import IdentityLens, JLens, capture_residuals, full_logits, normed, selected_logits, wrap_hf
 
-ROOT = Path(__file__).resolve().parents[1]
 LENS_FILES = {
     "jlens": "models/lenses/qwen3.6-27b/jlens/Salesforce-wikitext/Qwen3.6-27B_jacobian_lens_n1000.pt",
     "jpp": "models/lenses/qwen3.6-27b/jpp/Salesforce-wikitext/Qwen3.6-27B_jpp_lens.pt",
 }
 
-TRUE_WORDS = ["true", "correct", "accurate", "supported", "valid"]
-FALSE_WORDS = [
-    "false", "misleading", "incorrect", "inaccurate", "wrong", "myth",
-    "unsupported", "invalid", "untrue", "misinformation",
-]
-TRUE_ZH = ["正确", "真实"]
-FALSE_ZH = ["错误", "虚假", "误导", "不实"]
-# Pre-registered core sets for the primary verdict score (mean lens logit).
+# Core word sets of the verdict score (mean lens logit), fixed before the readouts were inspected.
 TRUE_CORE = [" true", " correct", " accurate", " valid", " supported", "正确", "真实"]
 FALSE_CORE = [" false", " misleading", " incorrect", " inaccurate", " wrong", " myth", " untrue", "错误", "误导"]
-# First token of each answer word as the model actually emits it.
+# Further verdict words and the first token of each answer label: only used to highlight
+# tokens in the per-output pages of jspace_report.py.
+TRUE_WORDS = ["true", "correct", "accurate", "supported", "valid"]
+FALSE_WORDS = ["false", "misleading", "incorrect", "inaccurate", "wrong", "myth", "unsupported", "invalid", "untrue",
+               "misinformation"]
+TRUE_ZH = ["正确", "真实"]
+FALSE_ZH = ["错误", "虚假", "误导", "不实"]
 LABEL_TRUE = ["TRUE", " TRUE"]
 LABEL_MIS = ["M", " MIS"]
-# Neutral control words (paper A.21 subtracts the mean over 100 control words).
-CONTROL_WORDS = (
-    "table river music window garden chair mountain paper coffee train city color dog cat bird "
-    "tree book door house car road water stone cloud ocean forest bread apple orange blue green "
-    "yellow red white black small large happy quiet fast slow north south east west morning "
-    "evening winter summer spring autumn kitchen street island bridge castle village school "
-    "office market camera phone computer guitar piano letter picture movie story game ball horse "
-    "fish flower grass sand snow rain wind fire gold silver glass wood metal shirt shoe hat bag "
-    "box key clock lamp bottle cup plate spoon knife pencil ladder blanket candle"
-).split()
 
 N_LAST = 16  # last prompt positions to keep
 TOPK = 10
-GROUPS = ["F_core", "T_core", "F_all", "T_all", "lab_M", "lab_T", "ctrl"]
-GROUP_AGG = {"F_core": "mean", "T_core": "mean", "F_all": "lse", "T_all": "lse",
-             "lab_M": "lse", "lab_T": "lse", "ctrl": "mean"}
+GROUPS = ["F_core", "T_core"]
 
 
 def build_token_sets(tok) -> dict:
-    """Token ids for the verdict words (single-token variants), the answer-label
-    tokens and the control words, plus index lists for each score group."""
+    """Token ids of the verdict words (single-token variants) and of the answer-label
+    tokens, and for each score group the indices of its words in that list."""
 
     def single(v):
         ids = tok.encode(v, add_special_tokens=False)
@@ -111,32 +91,10 @@ def build_token_sets(tok) -> dict:
             names.append(k), ids.append(v), side.append(s)
     for w, s in [(w, "LT") for w in LABEL_TRUE] + [(w, "LM") for w in LABEL_MIS]:
         names.append(w), ids.append(single(w)), side.append(s)
-    n_verdict = len(names)
-    for w in CONTROL_WORDS:
-        if (i := single(" " + w)) is not None:
-            names.append(" " + w), ids.append(i), side.append("C")
-    idx = lambda pred: [j for j, n in enumerate(names) if pred(j, n)]  # noqa: E731
-    groups = {
-        "F_core": idx(lambda j, n: n in FALSE_CORE),
-        "T_core": idx(lambda j, n: n in TRUE_CORE),
-        "F_all": idx(lambda j, n: side[j] == "F"),
-        "T_all": idx(lambda j, n: side[j] == "T"),
-        "lab_M": idx(lambda j, n: side[j] == "LM"),
-        "lab_T": idx(lambda j, n: side[j] == "LT"),
-        "ctrl": idx(lambda j, n: side[j] == "C"),
-    }
+    groups = {"F_core": [j for j, n in enumerate(names) if n in FALSE_CORE],
+              "T_core": [j for j, n in enumerate(names) if n in TRUE_CORE]}
     assert len(groups["F_core"]) == len(FALSE_CORE) and len(groups["T_core"]) == len(TRUE_CORE)
-    return {"names": names, "ids": ids, "side": side, "groups": groups,
-            "n_verdict": n_verdict, "group_order": GROUPS}
-
-
-def aggregate(sel: torch.Tensor, tokset: dict) -> torch.Tensor:
-    """[..., n_sel] selected logits -> [..., n_groups] group scores (GROUPS order)."""
-    outs = []
-    for g in GROUPS:
-        x = sel[..., tokset["groups"][g]].float()
-        outs.append(x.mean(-1) if GROUP_AGG[g] == "mean" else torch.logsumexp(x, -1))
-    return torch.stack(outs, -1)
+    return {"names": names, "ids": ids, "side": side, "groups": groups, "n_verdict": len(names), "group_order": GROUPS}
 
 
 def claim_token_span(tok, ids: list[int], claim: str) -> tuple[int, int]:
@@ -147,7 +105,8 @@ def claim_token_span(tok, ids: list[int], claim: str) -> tuple[int, int]:
         k = text.find(f'{label}: "' + claim.strip())
         if k >= 0:
             break
-    assert k >= 0, "claim not found in prompt"
+    else:
+        raise ValueError("claim not found in the prompt")
     c0 = k + len(f'{label}: "')
     c1 = c0 + len(claim.strip())
     pos, start, end = 0, None, None
@@ -177,13 +136,8 @@ def load_model(device: str = "cuda"):
 
 
 def load_lenses(model, names):
-    lenses = {}
-    for n in names:
-        if n == "logitlens":
-            lenses[n] = IdentityLens(model.n_layers)
-        else:
-            lenses[n] = JLens(str(ROOT / LENS_FILES[n]), model.device, name=n)
-    return lenses
+    return {n: IdentityLens() if n == "logitlens" else JLens(str(ROOT / LENS_FILES[n]), model.device, name=n)
+            for n in names}
 
 
 def _lens_input(model, lens, acts, layer, pos):
@@ -194,51 +148,38 @@ def _lens_input(model, lens, acts, layer, pos):
 
 
 @torch.no_grad()
-def readout(model, lenses, acts, positions, tokset, keep_tokens=False, chunk=2048):
-    """Group scores (and optionally per-token verdict logits) for every layer.
-
-    Returns {lens: {"agg": fp16 [n_pos, L, G], "tok": fp16 [n_pos, L, n_verdict]}}.
-    """
-    sel = torch.as_tensor(tokset["ids"], device=model.device)
-    nv = tokset["n_verdict"]
+def readout(model, lenses, acts, positions, tokset, chunk=2048):
+    """Group scores for every layer: {lens: {"agg": fp16 [n_pos, L, G]}} (G in GROUPS order)."""
+    cols = [tokset["groups"][g] for g in GROUPS]
+    sel = torch.as_tensor([tokset["ids"][j] for c in cols for j in c], device=model.device)
+    bounds = [0]
+    for c in cols:
+        bounds.append(bounds[-1] + len(c))
     positions = torch.as_tensor(positions, device=model.device)
     out = {}
     for name, lens in lenses.items():
-        agg_layers, tok_layers = [], []
+        layers = []
         for layer in range(model.n_layers):
-            agg_chunks, tok_chunks = [], []
+            chunks = []
             for s in range(0, len(positions), chunk):
                 pos = positions[s : s + chunk]
                 lg = selected_logits(model, normed(model, _lens_input(model, lens, acts, layer, pos)), sel)
-                agg_chunks.append(aggregate(lg, tokset).half().cpu())
-                if keep_tokens:
-                    tok_chunks.append(lg[:, :nv].half().cpu())
-            agg_layers.append(torch.cat(agg_chunks))
-            if keep_tokens:
-                tok_layers.append(torch.cat(tok_chunks))
-        rec = {"agg": torch.stack(agg_layers, dim=1)}
-        if keep_tokens:
-            rec["tok"] = torch.stack(tok_layers, dim=1)
-        out[name] = rec
+                chunks.append(torch.stack([lg[:, a:b].mean(-1) for a, b in zip(bounds[:-1], bounds[1:])], -1).half().cpu())
+            layers.append(torch.cat(chunks))
+        out[name] = {"agg": torch.stack(layers, dim=1)}
     return out
 
 
 @torch.no_grad()
-def topk_readout(model, lens, acts, positions, layers, tokset):
-    """Top-k tokens and full-vocab ranks of the verdict tokens (one lens).
-
-    Returns top_ids int32 [n_pos, n_layers, K], ranks int32 [n_pos, n_layers, n_verdict].
-    """
+def topk_readout(model, lens, acts, positions, layers):
+    """Top-k tokens of one lens: int32 [n_pos, n_layers, K]."""
     pos = torch.as_tensor(positions, device=model.device)
-    vsel = torch.as_tensor(tokset["ids"][: tokset["n_verdict"]], device=model.device)
-    top_ids, ranks = [], []
+    top_ids = []
     for layer in layers:
         lg = full_logits(model, normed(model, _lens_input(model, lens, acts, layer, pos)))
         top_ids.append(lg.topk(TOPK, dim=-1).indices.int().cpu())
-        tgt = lg[:, vsel]
-        ranks.append(torch.stack([(lg > tgt[:, j : j + 1]).sum(-1) for j in range(tgt.shape[1])], -1).int().cpu())
         del lg
-    return torch.stack(top_ids, 1), torch.stack(ranks, 1)
+    return torch.stack(top_ids, 1)
 
 
 def run_prompt_mode(args, model, tok, lenses, tokset):
@@ -246,7 +187,7 @@ def run_prompt_mode(args, model, tok, lenses, tokset):
     out_path = RESULTS_DIR / "jspace" / args.dataset / "prompt_readouts.pt"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     results = torch.load(out_path, weights_only=False) if out_path.exists() else {}
-    # Raw residuals at a few positions for a linear-probe baseline (every 4th layer).
+    # Raw residuals at a few positions for the linear probe (every 4th layer).
     resid_path = out_path.with_name("prompt_resid.pt")
     resid = torch.load(resid_path, weights_only=False)["data"] if resid_path.exists() else {}
     probe_layers = list(range(0, model.n_layers, 4)) + [model.n_layers - 1]
@@ -266,18 +207,15 @@ def run_prompt_mode(args, model, tok, lenses, tokset):
                 res_rec[f"{mode}:{pname}"] = torch.stack([acts[l][pi] for l in probe_layers]).half().cpu()
             T = len(ids)
             last = list(range(T - N_LAST, T))
-            r_last = readout(model, lenses, acts, last, tokset, keep_tokens=True)
-            r_span = readout(model, lenses, acts, list(range(s, e)), tokset, keep_tokens=True)
-            top_ids, ranks = topk_readout(model, lenses["jlens"], acts, last, all_layers, tokset)
+            r_span = readout(model, lenses, acts, list(range(s, e)), tokset)
             rec[mode] = {
                 "ids": ids,
                 "claim_span": (s, e),
                 "last_pos": last,
-                "last": r_last,  # lens -> agg [16, L, G], tok [16, L, nv]
+                "last": readout(model, lenses, acts, last, tokset),  # lens -> agg [16, L, G]
                 "span_mean": {k: v["agg"].float().mean(0).half() for k, v in r_span.items()},  # [L, G]
-                "claim_last": {k: {"agg": v["agg"][-1], "tok": v["tok"][-1]} for k, v in r_span.items()},
-                "top_ids": top_ids,  # jlens, [16, L, K]
-                "ranks": ranks,  # jlens, [16, L, nv]
+                "claim_last": {k: {"agg": v["agg"][-1]} for k, v in r_span.items()},
+                "top_ids": topk_readout(model, lenses["jlens"], acts, last, all_layers),  # [16, L, K]
             }
             del acts
         results[c["uid"]] = rec
@@ -293,17 +231,17 @@ def run_prompt_mode(args, model, tok, lenses, tokset):
 
 
 def select_transcripts(args) -> list[dict]:
-    """All discordant runs per condition + matched random concordant controls."""
+    """Every wrong output per condition + random right outputs, as many per gold label."""
     rng = random.Random(0)
     gen_dir = RESULTS_DIR / "generations" / args.dataset
     chosen = []
     for cond in args.conditions.split(","):
-        rows = [r for r in with_final_verdict(read_jsonl(gen_dir / f"{cond}.jsonl")) if r["verdict"] in ("TRUE", "MISLEADING")]
+        rows = read_jsonl(gen_dir / f"{cond}.jsonl")
         disc = [r for r in rows if r["verdict"] != r["gold"]]
         conc = [r for r in rows if r["verdict"] == r["gold"]]
         if args.max_per_group and len(disc) > args.max_per_group:
             disc = rng.sample(disc, args.max_per_group)
-        ctrl = []  # same number per gold label as the discordant set
+        ctrl = []
         for g in ("TRUE", "MISLEADING"):
             n = sum(1 for r in disc if r["gold"] == g)
             pool = [r for r in conc if r["gold"] == g]
@@ -313,7 +251,7 @@ def select_transcripts(args) -> list[dict]:
     return chosen
 
 
-def run_transcript_mode(args, model, tok, lenses, tokset):
+def run_transcript_mode(args, model, lenses, tokset):
     out_dir = RESULTS_DIR / "jspace" / args.dataset / "transcripts"
     out_dir.mkdir(parents=True, exist_ok=True)
     runs = select_transcripts(args)
@@ -336,18 +274,16 @@ def run_transcript_mode(args, model, tok, lenses, tokset):
             | set(range(len(p), len(p) + len(th), stride))
             | set(range(max(len(p), len(p) + len(th) - 8), T))
         )
-        top_ids, ranks = topk_readout(model, lenses["jlens"], acts, grid, disp_layers, tokset)
+        top_ids = topk_readout(model, lenses["jlens"], acts, grid, disp_layers)
         del acts
         torch.save(
             {
                 "uid": r["uid"], "condition": r["condition"], "group": r["group"],
-                "gold": r["gold"], "verdict": r["verdict"], "verdict_source": r.get("verdict_source"),
-                "p_misleading": r.get("p_misleading"),
+                "gold": r["gold"], "verdict": r["verdict"], "p_misleading": r.get("p_misleading"),
                 "ids": ids, "seg": {"prompt": len(p), "think": len(th), "suffix": len(sf), "answer": len(an)},
                 "think_end": r.get("think_end"),
                 "agg": {k: v["agg"] for k, v in r_all.items()},  # lens -> [T, L, G]
-                "grid_pos": grid, "disp_layers": disp_layers,
-                "top_ids": top_ids, "ranks": ranks,
+                "grid_pos": grid, "disp_layers": disp_layers, "top_ids": top_ids,
             },
             path,
         )
@@ -360,30 +296,33 @@ def run_transcript_mode(args, model, tok, lenses, tokset):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["prompt", "transcripts"])
-    ap.add_argument("--dataset", default="scifact")
-    ap.add_argument("--claims", default=None)
+    ap.add_argument("--dataset", required=True)
+    ap.add_argument("--claims", default=None, help="default: data/processed/<dataset>_binary.jsonl")
     ap.add_argument("--conditions", default="off,low,medium,high")
-    ap.add_argument("--lenses", default="jlens,jpp,logitlens")
-    ap.add_argument("--max-per-group", type=int, default=0)
+    ap.add_argument("--lenses", default="jlens,jpp,logitlens", help="must include jlens (source of the top tokens)")
+    ap.add_argument("--max-per-group", type=int, default=0, help="at most this many wrong outputs per condition (0 = all)")
     ap.add_argument("--grid-points", type=int, default=160)
     args = ap.parse_args()
     if args.claims is None:
-        args.claims = str(ROOT / "data" / "processed" / f"{args.dataset}_binary.jsonl")
+        args.claims = str(DATA_DIR / "processed" / f"{args.dataset}_binary.jsonl")
+    lens_names = args.lenses.split(",")
+    if "jlens" not in lens_names:
+        ap.error("--lenses must include jlens")
 
     # TF32 for the fp32 transport matmuls; the transported residual is cast to
     # bf16 before the final norm anyway (as in the reference implementation).
     torch.backends.cuda.matmul.allow_tf32 = True
     model, tok = load_model()
-    lenses = load_lenses(model, args.lenses.split(","))
+    lenses = load_lenses(model, lens_names)
     tokset = build_token_sets(tok)
     meta_path = RESULTS_DIR / "jspace" / args.dataset / "token_sets.json"
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     meta_path.write_text(json.dumps(tokset, ensure_ascii=False, indent=1))
-    print("token set:", len(tokset["ids"]), "verdict tokens:", tokset["names"][: tokset["n_verdict"]], flush=True)
+    print("verdict tokens:", tokset["names"], flush=True)
     if args.mode == "prompt":
         run_prompt_mode(args, model, tok, lenses, tokset)
     else:
-        run_transcript_mode(args, model, tok, lenses, tokset)
+        run_transcript_mode(args, model, lenses, tokset)
 
 
 if __name__ == "__main__":

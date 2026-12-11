@@ -1,9 +1,9 @@
 """Approximate tagging of the reasons the model gives in its thinking for each
-error (FP / FN), per reasoning condition. Keyword heuristics over the model's
+output (TP / FP / FN / TN), per reasoning condition. Keyword heuristics over the model's
 own words, so treat the shares as a starting point for manual review, not as
 measurements.
 
-Output: results/metrics/<dataset>/error_reasons.csv (per error, tags) and
+Output: results/metrics/<dataset>/error_reasons.csv (per output, tags) and
         results/metrics/<dataset>/error_reasons_summary.csv (share per tag).
 """
 
@@ -14,7 +14,7 @@ import re
 
 import pandas as pd
 
-from common import RESULTS_DIR, read_jsonl, with_final_verdict
+from common import RESULTS_DIR, read_jsonl
 
 TAGS = {
     # the claim's wording itself is treated as the problem
@@ -39,17 +39,15 @@ TAG_RE = {k: re.compile(v, re.I) for k, v in TAGS.items()}
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dataset", default="scifact")
+    ap.add_argument("--dataset", required=True)
     args = ap.parse_args()
     rows = []
     for c in ("low", "medium", "high"):
         p = RESULTS_DIR / "generations" / args.dataset / f"{c}.jsonl"
         if not p.exists():
             continue
-        for r in with_final_verdict(read_jsonl(p)):
+        for r in read_jsonl(p):
             v, g = r["verdict"], r["gold"]
-            if v not in ("TRUE", "MISLEADING"):
-                continue
             status = ("TP" if g == "MISLEADING" else "TN") if v == g else ("FP" if v == "MISLEADING" else "FN")
             text = r.get("think_text", "")
             tags = {k: bool(rx.search(text)) for k, rx in TAG_RE.items()}

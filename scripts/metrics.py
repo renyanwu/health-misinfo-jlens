@@ -8,11 +8,14 @@ Positive class = MISLEADING.
 Outputs (results/metrics/<dataset>/):
   summary.csv / summary.json     metrics with 95% bootstrap CIs
   mcnemar.csv                    paired accuracy tests between conditions
-  transitions.csv                how each claim's error status changes off->low->medium->high
+  by_thinking_length.csv         accuracy by how long the model thinks when unconstrained
+  truncation.csv                 traces that ended on their own vs traces cut at the budget
+  status_by_condition.csv        TP / FP / FN / TN of every item in every condition
+  transitions.csv                how each item's status changes off->low->medium->high
+  persistence.json               items wrong in every condition, in none, only without thinking
   errors_<condition>.csv         every FP/FN with claim text and confidence
   feature_error_rates.csv        FP/FN rates by simple claim features
   calibration.json               reliability-curve data + ECE/Brier/AUC
-  figs/*.png
 """
 
 from __future__ import annotations
@@ -23,21 +26,14 @@ import math
 import re
 from pathlib import Path
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy.stats import binomtest
 from sklearn.metrics import roc_auc_score
 
-from common import DATA_DIR, RESULTS_DIR, read_jsonl, with_final_verdict
+from common import DATA_DIR, LABELS, RESULTS_DIR, read_jsonl
 
 COND_ORDER = ["off", "low", "medium", "high"]
-# Palette: one hue per condition, ordered light->dark (reasoning increases).
-COND_COLORS = {"off": "#9ecae1", "low": "#6baed6", "medium": "#3182bd", "high": "#08519c"}
-FP_COLOR, FN_COLOR = "#d95f02", "#7570b3"
 
 
 def load_runs(dataset: str, conditions: list[str]) -> pd.DataFrame:
@@ -49,9 +45,11 @@ def load_runs(dataset: str, conditions: list[str]) -> pd.DataFrame:
         if not path.exists():
             continue
         seen = set()
-        for r in with_final_verdict(read_jsonl(path)):
+        for r in read_jsonl(path):
             if r["uid"] in seen or r["uid"] not in claims:
                 continue
+            if r["verdict"] not in LABELS:
+                raise ValueError(f"{path}: the answer of {r['uid']} is not a label ({r['verdict']!r})")
             seen.add(r["uid"])
             rows.append(
                 {
@@ -59,7 +57,6 @@ def load_runs(dataset: str, conditions: list[str]) -> pd.DataFrame:
                     "condition": c,
                     "gold": r["gold"],
                     "verdict": r["verdict"],
-                    "verdict_source": r["verdict_source"],
                     "p_misleading": r.get("p_misleading", np.nan),
                     "n_think": r.get("n_think_tokens", 0),
                     "think_end": r.get("think_end", "none"),
@@ -161,7 +158,7 @@ def mcnemar(a_correct: np.ndarray, b_correct: np.ndarray) -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dataset", default="scifact")
+    ap.add_argument("--dataset", required=True)
     ap.add_argument("--conditions", default="off,low,medium,high")
     ap.add_argument("--results-dir", default=None, help="override (testing)")
     args = ap.parse_args()
@@ -170,7 +167,7 @@ def main():
         RESULTS_DIR = Path(args.results_dir)
     conds = args.conditions.split(",")
     out = RESULTS_DIR / "metrics" / args.dataset
-    (out / "figs").mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     df = load_runs(args.dataset, conds)
     conds = [c for c in conds if c in set(df["condition"].astype(str))]
 
@@ -179,22 +176,14 @@ def main():
     calib = {}
     for c in conds:
         d = df[df.condition == c]
-        parsed = d[d.verdict.isin(["TRUE", "MISLEADING"])]
-        gold = (parsed.gold == "MISLEADING").astype(int).to_numpy()
-        pred = (parsed.verdict == "MISLEADING").astype(int).to_numpy()
+        gold = (d.gold == "MISLEADING").astype(int).to_numpy()
+        pred = (d.verdict == "MISLEADING").astype(int).to_numpy()
         cm = confusion(gold, pred)
         s = scores(cm)
         ci = bootstrap_ci(gold, pred)
-        row = {"condition": c, "n": len(d), "n_parsed": len(parsed), **cm, **s}
+        row = {"condition": c, "n": len(d), **cm, **s}
         for k in ("precision", "recall", "f1", "accuracy", "balanced_accuracy", "macro_f1", "specificity"):
             row[f"{k}_lo"], row[f"{k}_hi"] = ci[k]
-        # sensitivity check: only answers that literally contain TRUE / MISLEADING
-        for src in ("parsed", "synonym", "fallback"):
-            row[f"n_{src}"] = int((d.verdict_source == src).sum())
-        strict = d[d.verdict_source == "parsed"]
-        s2 = scores(confusion((strict.gold == "MISLEADING").to_numpy(int), (strict.verdict == "MISLEADING").to_numpy(int)))
-        for k in ("precision", "recall", "f1", "accuracy"):
-            row[f"{k}_parsed_only"] = s2[k]
         # sensitivity check: the more likely label token instead of the sampled answer
         pm = d.p_misleading.to_numpy(dtype=float)
         okp = ~np.isnan(pm)
@@ -208,8 +197,7 @@ def main():
         row["think_tokens_median"] = float(np.median(th))
         row["think_tokens_p90"] = float(np.percentile(th, 90))
         row["budget_hit_rate"] = float((d.think_end == "budget").mean()) if c != "off" else 0.0
-        probs = parsed.p_misleading.to_numpy(dtype=float)
-        ok = ~np.isnan(probs)
+        probs, ok = pm, okp
         if ok.sum() > 10 and len(set(gold[ok])) == 2:
             e, bins = ece(probs[ok], gold[ok])
             row["auc_p_misleading"] = float(roc_auc_score(gold[ok], probs[ok]))
@@ -237,6 +225,8 @@ def main():
         brows = []
         for lo, hi in bins:
             us = hl[(hl >= lo) & ((hl < hi) if hi else True)].index
+            if not len(us):
+                continue
             row = {"high_thinking_tokens": f"{lo}–{hi}" if hi else f"≥ {lo}", "claims": len(us)}
             for c in conds:
                 d = df[(df.condition == c) & df.uid.isin(us)]
@@ -260,7 +250,8 @@ def main():
                 row[f"acc_{c2}"] = float((d2.verdict == d2.gold).mean())
                 row[f"flag_{c2}"] = float((d2.verdict == "MISLEADING").mean())
             trows.append(row)
-    pd.DataFrame(trows).to_csv(out / "truncation.csv", index=False)
+    cols = ["condition", "thinking", "claims"] + [f"{k}_{c}" for c in conds for k in ("acc", "flag")]
+    pd.DataFrame(trows, columns=cols).to_csv(out / "truncation.csv", index=False)  # empty when no level has both endings
 
     # ---------------- paired tests -----------------
     wide = df.pivot(index="uid", columns="condition", values="verdict")
@@ -271,12 +262,10 @@ def main():
     for i, a in enumerate(conds):
         for b in conds[i + 1:]:
             tests.append({"a": a, "b": b, "acc_a": correct[a].mean(), "acc_b": correct[b].mean(), **mcnemar(correct[a], correct[b])})
-    pd.DataFrame(tests).to_csv(out / "mcnemar.csv", index=False)
+    pd.DataFrame(tests, columns=["a", "b", "acc_a", "acc_b", "a_only_correct", "b_only_correct", "p_value"]).to_csv(out / "mcnemar.csv", index=False)
 
     # ---------------- Task 3: FP / FN breakdown -----------------
     def status(v, g):
-        if v not in ("TRUE", "MISLEADING"):
-            return "unparsed"
         if v == g:
             return "TP" if g == "MISLEADING" else "TN"
         return "FP" if v == "MISLEADING" else "FN"
@@ -290,7 +279,7 @@ def main():
         for sa in tab.index:
             for sb in tab.columns:
                 trans.append({"from": a, "to": b, "status_from": sa, "status_to": sb, "n": int(tab.loc[sa, sb])})
-    pd.DataFrame(trans).to_csv(out / "transitions.csv", index=False)
+    pd.DataFrame(trans, columns=["from", "to", "status_from", "status_to", "n"]).to_csv(out / "transitions.csv", index=False)
 
     # error persistence across all conditions
     err = st.isin(["FP", "FN"])
@@ -307,7 +296,7 @@ def main():
     dff = pd.concat([df, feats], axis=1)
     frows = []
     for c in conds:
-        d = dff[(dff.condition == c) & (dff.status != "unparsed")]
+        d = dff[dff.condition == c]
         for f in feats.columns:
             for val in (True, False):
                 m = d[f] == val
@@ -333,84 +322,12 @@ def main():
         e = df[(df.condition == c) & df.status.isin(["FP", "FN"])].copy()
         e["confidence"] = np.where(e.verdict == "MISLEADING", e.p_misleading, 1 - e.p_misleading)
         e.sort_values(["status", "confidence"], ascending=[True, False])[
-            ["uid", "status", "gold", "verdict", "verdict_source", "confidence", "n_think", "think_end", "claim"]
+            ["uid", "status", "gold", "verdict", "confidence", "n_think", "think_end", "claim"]
         ].to_csv(out / f"errors_{c}.csv", index=False)
 
-    # ---------------- figures -----------------
-    # Quick-look figures only; build_report.py renders the polished versions.
-    for fn, data in ((plot_metrics, summ), (plot_fp_fn, summ), (plot_calibration, calib)):
-        try:
-            fn(data, out / "figs", args.dataset)
-        except Exception as e:  # never let a plotting problem stop the pipeline
-            print(f"[warn] {fn.__name__} failed: {e!r}")
-    print(summ[["condition", "n_parsed", "tp", "fp", "fn", "tn", "precision", "recall", "f1", "accuracy",
+    print(summ[["condition", "n", "tp", "fp", "fn", "tn", "precision", "recall", "f1", "accuracy",
                 "macro_f1", "think_tokens_mean", "budget_hit_rate"]].to_string(index=False))
     print(json.dumps(persist))
-
-
-def plot_metrics(summ, figdir, dataset):
-    metrics = [("precision", "Precision"), ("recall", "Recall"), ("f1", "F1"), ("accuracy", "Accuracy")]
-    fig, ax = plt.subplots(figsize=(8, 4.2))
-    x = np.arange(len(metrics))
-    w = 0.8 / len(summ)
-    for i, (_, r) in enumerate(summ.iterrows()):
-        vals = [r[m] for m, _ in metrics]
-        lo = [r[m] - r[f"{m}_lo"] for m, _ in metrics]
-        hi = [r[f"{m}_hi"] - r[m] for m, _ in metrics]
-        ax.bar(x + (i - (len(summ) - 1) / 2) * w, vals, w * 0.92, yerr=[lo, hi], capsize=2,
-               color=COND_COLORS[r.condition], label=f"{r.condition}", error_kw={"lw": 0.8})
-    ax.set_xticks(x, [m for _, m in metrics])
-    ax.set_ylim(0, 1)
-    ax.set_ylabel("score (positive class = MISLEADING)")
-    ax.set_title(f"{dataset}: classification by reasoning level (95% bootstrap CI)")
-    ax.legend(title="reasoning", frameon=False, ncol=4, loc="upper center", bbox_to_anchor=(0.5, -0.1))
-    ax.spines[["top", "right"]].set_visible(False)
-    fig.tight_layout()
-    fig.savefig(figdir / "metrics_by_condition.png", dpi=160)
-    plt.close(fig)
-
-
-def plot_fp_fn(summ, figdir, dataset):
-    fig, axes = plt.subplots(1, 2, figsize=(9, 3.6))
-    x = np.arange(len(summ))
-    axes[0].bar(x - 0.2, summ.fp, 0.4, color=FP_COLOR, label="FP (true claim flagged)")
-    axes[0].bar(x + 0.2, summ.fn, 0.4, color=FN_COLOR, label="FN (misleading claim missed)")
-    axes[0].set_xticks(x, summ.condition)
-    axes[0].set_ylabel("count")
-    axes[0].set_title("Errors by type")
-    axes[0].legend(frameon=False, fontsize=8)
-    axes[1].plot(x, summ.fpr, "o-", color=FP_COLOR, label="FP rate (of TRUE claims)")
-    axes[1].plot(x, summ.fnr, "o-", color=FN_COLOR, label="FN rate (of MISLEADING claims)")
-    axes[1].set_xticks(x, summ.condition)
-    axes[1].set_ylim(0, max(0.05, float(np.nanmax([summ.fpr.max(), summ.fnr.max()]))) * 1.25)
-    axes[1].set_title("Error rates")
-    axes[1].legend(frameon=False, fontsize=8)
-    for a in axes:
-        a.spines[["top", "right"]].set_visible(False)
-        a.set_xlabel("reasoning level")
-    fig.suptitle(dataset)
-    fig.tight_layout()
-    fig.savefig(figdir / "fp_fn_by_condition.png", dpi=160)
-    plt.close(fig)
-
-
-def plot_calibration(calib, figdir, dataset):
-    if not calib:
-        return
-    fig, ax = plt.subplots(figsize=(4.6, 4.2))
-    ax.plot([0.5, 1], [0.5, 1], color="#999999", lw=0.8, ls="--")
-    for c, d in calib.items():
-        b = d["bins"]
-        ax.plot([x["confidence"] for x in b], [x["accuracy"] for x in b], "o-", color=COND_COLORS[c],
-                label=f"{c} (ECE {d['ece']:.3f})", ms=3)
-    ax.set_xlabel("confidence in predicted label (answer-token prob.)")
-    ax.set_ylabel("observed accuracy")
-    ax.set_title(f"{dataset}: reliability")
-    ax.legend(frameon=False, fontsize=8)
-    ax.spines[["top", "right"]].set_visible(False)
-    fig.tight_layout()
-    fig.savefig(figdir / "calibration.png", dpi=160)
-    plt.close(fig)
 
 
 if __name__ == "__main__":

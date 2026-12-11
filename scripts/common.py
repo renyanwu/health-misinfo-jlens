@@ -1,4 +1,5 @@
-"""Shared definitions for the health-claim experiments (prompt, conditions, parsing).
+"""Shared definitions for the health-claim experiments: prompts, reasoning levels, sampling
+and the rules that turn ratings into a label.
 
 Everything that must be identical between the generation run (vLLM) and the
 J-lens analysis (HF transformers) lives here, so both sides build exactly the
@@ -8,7 +9,6 @@ same token sequences.
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,8 +16,7 @@ MODEL_DIR = ROOT / "models" / "Qwen3.6-27B"
 DATA_DIR = ROOT / "data"
 RESULTS_DIR = ROOT / "results"
 
-LABELS = ("TRUE", "MISLEADING")
-POSITIVE = "MISLEADING"  # precision/recall are reported for the misleading class
+LABELS = ("TRUE", "MISLEADING")  # precision and recall are reported for MISLEADING
 
 PROMPT_TEMPLATE = (
     "Assess the following health claim.\n\n"
@@ -158,13 +157,13 @@ def feedback_notes() -> dict[int, list[str]]:
         _feedback_notes = {int(k): v["bullets"] for k, v in data["criteria"].items()}
     return _feedback_notes
 
+
 # Qwen's documented way to cut thinking short when a budget runs out.
 EARLY_STOP_TEXT = (
     "\n\nConsidering the limited time by the user, I have to give the solution "
     "based on the thinking directly now.\n</think>\n\n"
 )
 
-THINK_START_ID = 248068  # <think>
 THINK_END_ID = 248069  # </think>
 IM_END_ID = 248046  # <|im_end|>
 ENDOFTEXT_ID = 248044  # <|endoftext|>
@@ -176,8 +175,7 @@ SAMPLING_NOTHINK = dict(temperature=0.7, top_p=0.8, top_k=20, min_p=0.0, presenc
 
 # Reasoning conditions. `budget` is the max number of thinking tokens; None = no
 # thinking. Budgets set by the team on 3 Nov 2026 (short / medium / long reasoning).
-# Runs before that used low 256 and medium 512, a quarter and a half of the natural
-# thinking length in a pilot (results/pilot_thinking_lengths.json).
+# Runs before that used low 256 and medium 512.
 CONDITIONS: dict[str, dict] = {
     "off": {"thinking": False, "budget": None},
     "low": {"thinking": True, "budget": 1024},
@@ -212,49 +210,6 @@ def prompt_ids(tokenizer, claim: str, thinking: bool, evidence: str | None = Non
         enable_thinking=thinking,
     )
     return tokenizer.encode(text, add_special_tokens=False)
-
-
-_VERDICT_RE = re.compile(r"\b(TRUE|MISLEADING)\b", re.IGNORECASE)
-
-
-def parse_verdict(answer: str) -> str | None:
-    """First TRUE/MISLEADING word in the final answer (case-insensitive)."""
-    if answer is None:
-        return None
-    m = _VERDICT_RE.search(answer)
-    return m.group(1).upper() if m else None
-
-
-_FALSE_RE = re.compile(r"\bFALSE\b")  # upper case only: a label, not prose like "a false positive"
-
-
-def resolve_verdict(r: dict) -> tuple[str | None, str]:
-    """Final verdict used by every analysis, and where it came from.
-
-    parsed    the answer contains TRUE / MISLEADING (``parse_verdict``)
-    synonym   the answer uses the label FALSE, which the prompt defines as MISLEADING
-    fallback  no label in the answer (budget-cut thinking that keeps reasoning past
-              ``</think>``): the more likely of the two label tokens at the first
-              answer position, i.e. ``p_misleading >= 0.5``
-    none      none of the above (no label token in the top-20 logprobs)
-    """
-    if r.get("verdict") in ("TRUE", "MISLEADING"):
-        return r["verdict"], "parsed"
-    if _FALSE_RE.search(r.get("answer_text") or ""):
-        return "MISLEADING", "synonym"
-    p = r.get("p_misleading")
-    if p is not None and p == p:
-        return ("MISLEADING" if p >= 0.5 else "TRUE"), "fallback"
-    return None, "none"
-
-
-def with_final_verdict(rows: list[dict]) -> list[dict]:
-    """Keep the raw parse in ``verdict_raw`` and put ``resolve_verdict`` in ``verdict``."""
-    for r in rows:
-        if "verdict_source" not in r:
-            r["verdict_raw"] = r.get("verdict")
-            r["verdict"], r["verdict_source"] = resolve_verdict(r)
-    return rows
 
 
 def read_jsonl(path) -> list[dict]:
