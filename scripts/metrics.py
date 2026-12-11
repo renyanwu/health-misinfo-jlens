@@ -248,7 +248,8 @@ def main():
                 row[f"acc_{c2}"] = float((d2.verdict == d2.gold).mean())
                 row[f"flag_{c2}"] = float((d2.verdict == "MISLEADING").mean())
             trows.append(row)
-    pd.DataFrame(trows).to_csv(out / "truncation.csv", index=False)
+    cols = ["condition", "thinking", "claims"] + [f"{k}_{c}" for c in conds for k in ("acc", "flag")]
+    pd.DataFrame(trows, columns=cols).to_csv(out / "truncation.csv", index=False)  # empty when no level has both endings
 
     # ---------------- paired tests -----------------
     wide = df.pivot(index="uid", columns="condition", values="verdict")
@@ -259,7 +260,7 @@ def main():
     for i, a in enumerate(conds):
         for b in conds[i + 1:]:
             tests.append({"a": a, "b": b, "acc_a": correct[a].mean(), "acc_b": correct[b].mean(), **mcnemar(correct[a], correct[b])})
-    pd.DataFrame(tests).to_csv(out / "mcnemar.csv", index=False)
+    pd.DataFrame(tests, columns=["a", "b", "acc_a", "acc_b", "a_only_correct", "b_only_correct", "p_value"]).to_csv(out / "mcnemar.csv", index=False)
 
     # ---------------- Task 3: FP / FN breakdown -----------------
     def status(v, g):
@@ -276,7 +277,7 @@ def main():
         for sa in tab.index:
             for sb in tab.columns:
                 trans.append({"from": a, "to": b, "status_from": sa, "status_to": sb, "n": int(tab.loc[sa, sb])})
-    pd.DataFrame(trans).to_csv(out / "transitions.csv", index=False)
+    pd.DataFrame(trans, columns=["from", "to", "status_from", "status_to", "n"]).to_csv(out / "transitions.csv", index=False)
 
     # error persistence across all conditions
     err = st.isin(["FP", "FN"])

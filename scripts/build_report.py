@@ -46,6 +46,15 @@ PROMPT_SHORT = {"fakehealth": "prompt 1\nzero-shot", "fakehealth_p2": "prompt 2\
 PAPER_MACRO_F1 = {"GPT-4": (0.45, 0.37, 0.63), "Gemini 1.5 Pro": (0.49, 0.66, 0.96)}
 
 
+def load_table(path: Path) -> pd.DataFrame | None:
+    """A results table; None when the file is missing or has no rows."""
+    try:
+        df = pd.read_csv(path)
+    except (FileNotFoundError, pd.errors.EmptyDataError):
+        return None
+    return df if len(df) else None
+
+
 def unit(ds: str) -> str:
     """What one item of the dataset is, for the page text."""
     return "stories" if ds.startswith("fakehealth") else "claims"
@@ -546,18 +555,17 @@ def main():
         if p.exists():
             summaries[ds] = pd.read_csv(p)
             extras[ds] = {
-                "mcnemar": pd.read_csv(RESULTS_DIR / "metrics" / ds / "mcnemar.csv"),
+                "mcnemar": load_table(RESULTS_DIR / "metrics" / ds / "mcnemar.csv"),
                 "calib": json.loads((RESULTS_DIR / "metrics" / ds / "calibration.json").read_text()),
                 "persist": json.loads((RESULTS_DIR / "metrics" / ds / "persistence.json").read_text()),
-                "trans": pd.read_csv(RESULTS_DIR / "metrics" / ds / "transitions.csv"),
+                "trans": load_table(RESULTS_DIR / "metrics" / ds / "transitions.csv"),
                 "feat": pd.read_csv(RESULTS_DIR / "metrics" / ds / "feature_error_rates.csv"),
             }
             jr = RESULTS_DIR / "jspace" / ds / "report"
             for name in ("prereason_auc", "discordant_origin", "trajectory_auc", "commitment", "prereason_cases", "discordant_index", "probe_auc", "prereason_status_pct",
                          "prereason_primary_auc", "prereason_flips"):
-                f = jr / f"{name}.csv"
-                if f.exists():
-                    extras[ds][name] = pd.read_csv(f)
+                if (df := load_table(jr / f"{name}.csv")) is not None:
+                    extras[ds][name] = df
 
     pilot = set(summaries) == set(PROMPTS)  # the run the text in report_text/ was written for
     parts = []
@@ -655,9 +663,8 @@ def main():
                                 "The same 1,108 stories under each prompt. Dots: point estimate; whiskers: 95% bootstrap "
                                 "interval (2,000 resamples over stories); one line per reasoning level. Recall (TRUE) is the "
                                 "share of well-rated stories accepted as TRUE."))
-            pm_path = RESULTS_DIR / "metrics" / "fakehealth_prompts" / "prompt_mcnemar.csv"  # compare_prompts.py
-            if pm_path.exists():
-                pm = pd.read_csv(pm_path)
+            pm = load_table(RESULTS_DIR / "metrics" / "fakehealth_prompts" / "prompt_mcnemar.csv")  # compare_prompts.py
+            if pm is not None:
                 fmt_p = lambda p: "p < 0.001" if p < 0.001 else f"p = {p:.3f}"  # noqa: E731
                 rows = []
                 for c in COND_ORDER:
@@ -705,12 +712,11 @@ def main():
                 })
             parts.append(f"<h3>{DS_LABEL.get(ds, ds)}</h3>")
             parts.append(table(pd.DataFrame(rows), raw=("precision", "recall", "F1", "accuracy")))
-            mc = extras[ds]["mcnemar"].copy()
-            mc["pair"] = mc.a + " vs " + mc.b
-            mc = mc[["pair", "acc_a", "acc_b", "a_only_correct", "b_only_correct", "p_value"]]
-            mc.columns = ["pair", "accuracy A", "accuracy B", "only A right", "only B right", "McNemar p"]
-            parts.append(f"<p class='sub'>Paired comparison on the same {unit(ds)} (exact McNemar test):</p>")
-            parts.append(table(mc, {"accuracy A": "{:.3f}", "accuracy B": "{:.3f}", "McNemar p": "{:.3g}"}))
+            if (mc := extras[ds]["mcnemar"]) is not None:
+                mc = mc.assign(pair=mc.a + " vs " + mc.b)[["pair", "acc_a", "acc_b", "a_only_correct", "b_only_correct", "p_value"]]
+                mc.columns = ["pair", "accuracy A", "accuracy B", "only A right", "only B right", "McNemar p"]
+                parts.append(f"<p class='sub'>Paired comparison on the same {unit(ds)} (exact McNemar test):</p>")
+                parts.append(table(mc, {"accuracy A": "{:.3f}", "accuracy B": "{:.3f}", "McNemar p": "{:.3g}"}))
             sens = pd.DataFrame({"condition": s.condition.values, "accuracy": s.accuracy.values,
                                  "accuracy (more likely label)": s.accuracy_argmax.values})
             parts.append("<p class='sub'>Robustness: the more likely of the two label tokens instead of the sampled "
@@ -726,15 +732,13 @@ def main():
                         out_[c] = [Raw(f"{a:.2f} <span class='ci'>({f:.0%} flagged)</span>") for a, f in zip(df[f"acc_{c}"], df[f"flag_{c}"])]
                 return out_
 
-            if (mdir / "by_thinking_length.csv").exists():
-                bl = pd.read_csv(mdir / "by_thinking_length.csv")
+            if (bl := load_table(mdir / "by_thinking_length.csv")) is not None:
                 bl = acc_flag(bl, ["high_thinking_tokens", "claims"]).rename(columns={"high_thinking_tokens": "thinking tokens at high",
                                                                                      "claims": unit(ds)})
                 parts.append(f"<p class='sub'>Where reasoning hurts: {unit(ds)} grouped by how long the model thinks when unconstrained "
                              "(high), a rough measure of difficulty. Accuracy in each condition, share flagged MISLEADING in brackets:</p>")
                 parts.append(table(bl, raw=tuple(c for c in conds_ds if c in bl.columns)))
-            if (mdir / "truncation.csv").exists() and len(pd.read_csv(mdir / "truncation.csv")):
-                tr_ = pd.read_csv(mdir / "truncation.csv")
+            if (tr_ := load_table(mdir / "truncation.csv")) is not None:
                 tr_["group"] = tr_.condition + ": " + tr_.thinking
                 tr_ = acc_flag(tr_, ["group", "claims"]).rename(columns={"claims": unit(ds)})
                 parts.append(f"<p class='sub'>Cut-off or complete? {unit(ds).capitalize()} split by whether their trace at the "
@@ -763,7 +767,7 @@ def main():
                          f"{pe['wrong_in_none']} are never wrong; {pe['right_only_off']} are right only without thinking; "
                          f"{pe['wrong_only_off']} are wrong only without thinking.</p>")
             tr = extras[ds]["trans"]
-            tr = tr[tr.status_from != tr.status_to]
+            tr = tr[tr.status_from != tr.status_to] if tr is not None else []
             if len(tr):
                 piv = tr.assign(step=tr["from"] + " → " + tr["to"], change=tr.status_from + " → " + tr.status_to)
                 piv = piv.pivot_table(index="change", columns="step", values="n", aggfunc="sum", fill_value=0)
@@ -786,9 +790,8 @@ def main():
                 parts.append(f"<p class='sub'>Error rates among {what} a given surface feature (FP rate among TRUE {unit(ds)}, "
                              f"FN rate among MISLEADING {unit(ds)}):</p>")
                 parts.append(table(ftp, {c: "{:.0%}" for c in cols}))
-            er = RESULTS_DIR / "metrics" / ds / "error_reasons_summary.csv"
-            if er.exists():
-                e2 = pd.read_csv(er)
+            e2 = load_table(RESULTS_DIR / "metrics" / ds / "error_reasons_summary.csv")
+            if e2 is not None:
                 tags = [c for c in e2.columns if c not in ("condition", "status", "n")]
                 e2 = e2[e2.condition == "high"].set_index("status").reindex(["FP", "TN", "FN", "TP"]).dropna(how="all").reset_index()
                 if len(e2):

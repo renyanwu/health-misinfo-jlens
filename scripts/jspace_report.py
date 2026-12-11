@@ -214,7 +214,8 @@ def prereason(pr, tokset, verd: pd.DataFrame, out: Path, n_layers: int, tok=None
                 "off_also_wrong": int((dd.off_verdict == dd.verdict).sum()) if c != "off" else None,
                 "concordant_lean_match_rate": float(k.lean_matches_verdict.mean()) if len(k) else np.nan,
             })
-    orig = pd.DataFrame(orig)
+    orig = pd.DataFrame(orig, columns=["condition", "error_type", "n", "pre_committed", "reasoning_induced", "pct_pre_committed",
+                                       "off_also_wrong", "concordant_lean_match_rate"])
     orig.to_csv(out / "discordant_origin.csv", index=False)
 
     # Primary AUCs with 95% bootstrap intervals (last prompt token, workspace band), per lens.
@@ -245,7 +246,8 @@ def prereason(pr, tokset, verd: pd.DataFrame, out: Path, n_layers: int, tok=None
             y = (vc[m] == "MISLEADING").astype(int)
             flips.append({"condition": c, "n_changed": int(m.sum()), "to_misleading": int(y.sum()),
                           "to_true": int((1 - y).sum()), "auc_final_verdict": safe_auc(y, prim[m])})
-    pd.DataFrame(flips).to_csv(out / "prereason_flips.csv", index=False)
+    pd.DataFrame(flips, columns=["condition", "n_changed", "to_misleading", "to_true", "auc_final_verdict"]).to_csv(
+        out / "prereason_flips.csv", index=False)
     return {"uids": uids, "V": V, "thr": thr, "prim": prim, "cases": cases, "auc": auc, "orig": orig, "lenses": lenses}
 
 
@@ -365,7 +367,7 @@ def trajectories(dataset, tokset, out: Path, n_layers: int, tok, smooth: int = 3
         for col in cols:
             rows.append({"condition": c, "point": col, "auc_verdict": safe_auc(y_v, d[col]),
                          "auc_gold": safe_auc(y_g, d[col]), "n": len(d)})
-    tauc = pd.DataFrame(rows)
+    tauc = pd.DataFrame(rows, columns=["condition", "point", "auc_verdict", "auc_gold", "n"])
     tauc.to_csv(out / "trajectory_auc.csv", index=False)
     return df, curves
 
@@ -591,7 +593,9 @@ def probe_analysis(dataset, verd: pd.DataFrame, out: Path):
                 oof[te] = clf.predict_proba(Xo[te])[:, 1]
             return {"position": pos, "layer": layers[li], "target": tname, "auc": roc_auc_score(yo, oof)}
 
-        jobs = [(li, t, y) for li in range(len(layers)) for t, y in targets.items() if len(set(y[y >= 0])) >= 2]
+        # 5-fold cross-validation needs at least five items of each class
+        targets = {t: y for t, y in targets.items() if np.bincount(y[y >= 0], minlength=2).min() >= 5}
+        jobs = [(li, t, y) for li in range(len(layers)) for t, y in targets.items()]
         with threadpool_limits(2):  # 4 workers x 2 BLAS threads: leave cores for the GPU job on the shared machine
             rows += Parallel(n_jobs=4, prefer="threads")(delayed(fit_one)(*j) for j in jobs)
     # Controls: can the wording alone predict the labels? (TF-IDF n-grams, same folds) On the
@@ -607,16 +611,18 @@ def probe_analysis(dataset, verd: pd.DataFrame, out: Path):
     for control, all_texts in controls.items():
         for tname, y in targets.items():
             ok = y >= 0
-            if len(set(y[ok])) < 2:
-                continue
             texts, yo = [t for t, k in zip(all_texts, ok) if k], y[ok]
             oof = np.zeros(len(yo))
-            for tr, te in StratifiedKFold(5, shuffle=True, random_state=0).split(texts, yo):
-                clf = make_pipeline(TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True), LogisticRegression(max_iter=2000))
-                clf.fit([texts[i] for i in tr], yo[tr])
-                oof[te] = clf.predict_proba([texts[i] for i in te])[:, 1]
+            try:
+                for tr, te in StratifiedKFold(5, shuffle=True, random_state=0).split(texts, yo):
+                    clf = make_pipeline(TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True), LogisticRegression(max_iter=2000))
+                    clf.fit([texts[i] for i in tr], yo[tr])
+                    oof[te] = clf.predict_proba([texts[i] for i in te])[:, 1]
+            except ValueError as e:  # too few texts to build a vocabulary
+                print(f"{control} for {tname} skipped: {e}")
+                continue
             rows.append({"position": control, "layer": -1, "target": tname, "auc": roc_auc_score(yo, oof)})
-    df = pd.DataFrame(rows)
+    df = pd.DataFrame(rows, columns=["position", "layer", "target", "auc"])
     df.to_csv(out / "probe_auc.csv", index=False)
     return df
 
