@@ -1,0 +1,24 @@
+# Model weights, lenses and downloaded datasets (see README for where to get them)
+/models/
+/data/raw/
+/data/processed/
+/third_party/
+
+# Outputs: generations, metrics, J-space readouts, reports, logs
+/results/
+/logs/
+
+# Earlier versions of the rewritten PubMedQA-L claims (the final one is tracked)
+/data/interim/pubmedqa_claims_v*.jsonl
+/data/interim/pubmedqa_claims_test.jsonl
+
+# Documents that are not part of this repository
+/*.pdf
+/*.html
+
+# Environment and caches
+/.venv/
+/.hf_home/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/

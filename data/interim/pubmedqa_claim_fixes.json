@@ -1,0 +1,90 @@
+{
+ "pubmedqa-25417760": {
+  "claim": "Risk factors for major depression during midlife among a community sample of women with and without prior major depression are the same.",
+  "reason": "either-or question; the sentence restated both options. 'yes' = the same (the conclusion reports different risk factors, gold = no)"
+ },
+ "pubmedqa-11380492": {
+  "claim": "The outcome of transsphenoidal pituitary surgery in Cushing's disease can be predicted.",
+  "reason": "subject changed: the surgery was made the predictor"
+ },
+ "pubmedqa-19108857": {
+  "claim": "There is a causative link between cerebromediastinal tuberculosis and a probable Say-Barber-Miller syndrome in a child.",
+  "reason": "sentence called the disease itself 'a causative link'"
+ },
+ "pubmedqa-20337874": {
+  "claim": "Current guidelines are sufficient to avoid delayed diagnosis of anorectal malformations.",
+  "reason": "guidelines were said to be 'for the delayed diagnosis'"
+ },
+ "pubmedqa-8910148": {
+  "claim": "Marginally acceptable hearts, as assessed by transesophageal echocardiography of left ventricular function in brain-dead patients, are suitable for transplantation.",
+  "reason": "sentence made the assessment the actor"
+ },
+ "pubmedqa-20674150": {
+  "claim": "Further improvements to the 2009 TNM version are needed, based on its validation in a large multi-institutional cohort of patients treated for renal cell carcinoma.",
+  "reason": "improvements were attached to the validation instead of the TNM version"
+ },
+ "pubmedqa-20549895": {
+  "claim": "Lebanese medical residents, as future doctors, apply the rules of prevention in their own health habits and vaccination status.",
+  "reason": "'residents' are the future doctors (medical residents), not the general population"
+ },
+ "pubmedqa-26859535": {
+  "claim": "Following the updated cervical cancer screening guidelines will miss cancers, judging by the screening history of women with invasive cervical cancer in an academic medical center.",
+  "reason": "sentence said cancers would be missed among women who already have cancer"
+ },
+ "pubmedqa-16046584": {
+  "claim": "Uterine natural killer cells have a potential role in irregular endometrial bleeding associated with menopausal hormone therapy.",
+  "reason": "roles inverted"
+ },
+ "pubmedqa-11566686": {
+  "claim": "Pyloric mucosal hypertrophy has an etiologic role in hypertrophic pyloric stenosis in infants.",
+  "reason": "the visualization technique was given the etiologic role"
+ },
+ "pubmedqa-22382608": {
+  "claim": "I-123-Ioflupane (DaTSCAN) SPECT findings in patients with essential tremor correlate with Parkinson's disease.",
+  "reason": "sentence correlated 'a SPECT study' with Parkinson's disease"
+ },
+ "pubmedqa-26460153": {
+  "claim": "Octogenarians really benefit from cardiac reoperations.",
+  "reason": "unclear who benefits"
+ },
+ "pubmedqa-16962519": {
+  "claim": "Uterine myomas really grow during pregnancy.",
+  "reason": "'as evidenced by volume change' was added"
+ },
+ "pubmedqa-23601294": {
+  "claim": "CT attenuation values used for urinary stone identification give the same information on different scanner models.",
+  "reason": "kept 'we' and the title phrase"
+ },
+ "pubmedqa-15475728": {
+  "claim": "Alcohol consumed with meals has a benefit with respect to acute myocardial infarction.",
+  "reason": "'a benefit in acute myocardial infarction' reads as a treatment effect"
+ },
+ "pubmedqa-27217036": {
+  "claim": "Kit mutation analysis will be a pathfinder for neoadjuvant imatinib in locally advanced gastrointestinal stromal tumours.",
+  "reason": "title phrase left before a colon"
+ },
+ "pubmedqa-19482903": {
+  "claim": "In treadmill testing of children who have spina bifida and are ambulatory, peak oxygen uptake reflects maximum oxygen uptake.",
+  "reason": "title phrase left before a colon"
+ },
+ "pubmedqa-25982163": {
+  "claim": "Delayed appendectomy will increase the complications.",
+  "reason": "title phrase left before a colon"
+ },
+ "pubmedqa-24973051": {
+  "claim": "In emergency medicine education, medical students meet the national standards for clinical encounters of selected core conditions.",
+  "reason": "title phrase left before a colon"
+ },
+ "pubmedqa-19401574": {
+  "claim": "In gadofosveset-enhanced MR angiography of carotid arteries, steady-state imaging improves the accuracy of first-pass imaging.",
+  "reason": "title phrase left before a colon"
+ },
+ "pubmedqa-19593710": {
+  "claim": "Electronic Stability Control (ESC) could change the way people drive.",
+  "reason": "kept 'we'"
+ },
+ "pubmedqa-21850494": {
+  "claim": "Some prognostic factors for hepatorenal syndrome are being missed.",
+  "reason": "'are missing' changes 'we are missing (overlooking)' into 'are absent'"
+ }
+}

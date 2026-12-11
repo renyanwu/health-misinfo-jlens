@@ -1,0 +1,101 @@
+<section class='read'>
+<h2>Key results</h2>
+<p class='sub'>1,108 FakeHealth (HealthStory) news stories rated by HealthNewsReview.org reviewers (651 with 4–5 stars →
+TRUE, 457 with 0–2 stars → MISLEADING), judged by Qwen3.6-27B (BF16) from the headline and the story. Three prompts,
+following Singla et al. (2025): zero-shot (prompt 1), with the reviewers' ten criteria (prompt 2), and with the criteria
+plus summaries of the reviewers' notes (prompt 3). Four reasoning levels: no thinking, and 1,024, 4,096 or 16,384
+thinking tokens. Every answer is constrained to the single word TRUE or MISLEADING (structured output). Positive class =
+MISLEADING. Intervals are 95% bootstrap intervals over stories; paired tests are exact McNemar tests on the same
+stories.</p>
+<h3>Tasks 1 and 3 · classification and errors</h3>
+<div class='callout'>
+<ul>
+<li><b>The prompt matters; reasoning does not.</b> Without thinking, macro-F1 is 0.57 [0.54, 0.60] zero-shot, 0.69
+[0.66, 0.72] with the criteria and 0.69 [0.67, 0.72] with the criteria and notes. No thinking budget beats answering
+directly under any prompt. Accuracy without thinking against full reasoning (high): 0.636 against 0.627 zero-shot
+(p = 0.38), 0.706 against 0.671 with the criteria (p = 0.006), 0.709 against 0.708 with the notes (p = 1.0).</li>
+<li><b>Zero-shot, the model misses most misleading stories.</b> It flags 15–22% of stories as MISLEADING against a
+true share of 41%. Recall is 0.23–0.32, and 312–353 of its 403–413 errors are false negatives. Accuracy (0.63–0.64)
+is barely above always answering TRUE (0.59). The full-reasoning traces that accept a poorly rated story call it
+plausible or consistent with what is known in 82% of cases, against 39% of the traces that flag one correctly. The
+model checks whether the science sounds right; the reviewers rated whether the reporting gives readers what they
+need (costs, harms, the size of the benefit, the quality of the evidence, independent sources).</li>
+<li><b>The criteria double recall, but reasoning gives much of it back.</b> With the criteria and no thinking, recall
+rises from 0.29 to 0.59 [0.54, 0.64] while precision holds (0.63 → 0.66). Macro-F1 gains 0.12
+[0.10, 0.15] (accuracy p &lt; 0.001). With medium or high reasoning, the model flags only 21–22% of stories and recall
+falls to 0.36–0.37. Of the answers that reasoning changes, 174 of 183 (medium) and 177 of 184 (high) go from
+MISLEADING to TRUE.</li>
+<li><b>The expert notes keep the gain through reasoning.</b> Without thinking, adding the notes changes nothing
+(macro-F1 +0.004 [−0.015, 0.022] over the criteria alone, accuracy p = 0.76). With reasoning they help: +0.056
+[0.031, 0.081] at medium and +0.067 [0.040, 0.095] at high (accuracy p = 0.006 and 0.002), because recall stays at
+0.51–0.53 instead of falling to 0.36–0.37. With the notes, full reasoning ties with no thinking. The 1,024-token
+budget gives the highest recall of any condition (0.72), at the cost of flagging 32% of well-rated stories.</li>
+<li><b>Medium and high are the same condition here.</b> Unconstrained traces have a median of 1,380 thinking tokens
+zero-shot, 1,540 with the criteria and 1,710 with the notes (90th percentiles 1,880–2,260). The 4,096-token budget
+cut one trace per prompt at most, and the 16,384-token budget none. Medium and high therefore differ only in the
+random sample: their accuracies are within 0.006 of each other (McNemar p ≥ 0.6), although single answers differ on
+8–12% of stories. The 1,024-token budget cut 88% of traces zero-shot and 99% with the criteria or notes.</li>
+<li><b>With the criteria, reasoning hurts where the model deliberates longest.</b> On the 619 stories where full
+reasoning runs to 1,500 tokens or more, accuracy is 0.627 against 0.688 without thinking: 88 answers turn wrong and
+50 turn right. On the 452 stories with traces of 1,100–1,500 tokens the two tie (0.732). Zero-shot and with the notes
+the same split shows small gaps (0.621 against 0.644, and 0.680 against 0.688).</li>
+<li><b>After reasoning, the model is always sure.</b> With medium or high reasoning, 2,193 of the 2,195 errors under
+the three prompts carry confidence ≥ 0.9 (mean 1.00). Reasoning also makes p(MISLEADING) rank the stories worse:
+AUC 0.71 → 0.61 zero-shot, 0.80 → 0.73 with the criteria, 0.79 → 0.77 with the notes (no thinking → high).
+Without thinking, a threshold on p(MISLEADING) chosen by 5-fold cross-validation lifts accuracy from 0.636 to 0.672
+zero-shot (0.706 → 0.726 with the criteria, 0.709 → 0.722 with the notes). After medium or high reasoning, 99–100%
+of the probabilities sit within 0.001 of 0 or 1, and a threshold gains nothing.</li>
+<li><b>A hard core of misleading stories is accepted every time.</b> Zero-shot, 304 stories (27%) are wrong in all
+four conditions, 265 of them poorly rated stories called TRUE. With the criteria this core shrinks to 205 stories
+(149 called TRUE), with the notes to 169 (96).</li>
+<li><b>Compared with Singla et al.</b> Across the three prompts they report macro-F1 0.45 → 0.37 → 0.63 for GPT-4 and
+0.49 → 0.66 → 0.96 for Gemini 1.5 Pro, on HealthRelease press releases. Qwen3.6-27B without thinking gives
+0.57 → 0.69 → 0.69 here. Prompt 2 helps as it did for Gemini. Prompt 3 adds nothing without thinking and 0.07 with
+full reasoning, far from the paper's jump. The set-ups differ (table in section 1). Their 3-star releases count as
+true. Their prompt-3 notes came from fake releases of the evaluated set, and the prompt-3 variant was chosen by
+iterative testing, so part of its gain may not carry over to new releases. Here no evaluated story's review reaches
+the prompt.</li>
+</ul>
+</div>
+<h3>Task 2 · J-space readout</h3>
+<div class='callout'>
+<ul>
+<li><b>Zero-shot, the verdict is set before reasoning.</b> At the last prompt token, before any reasoning token,
+the J-lens verdict score predicts the model's eventual answer with AUC 0.84–0.90 across conditions. It predicts the
+reviewers' label with 0.73 [0.69, 0.75]. False positives already sit with the correct MISLEADING answers there (mean
+percentile of the score 70–82, against 81–85; 78–95% are above the median). False negatives sit in between (55–57,
+against 35–37 for stories rightly accepted), the same without thinking as with full reasoning.</li>
+<li><b>With the criteria in the prompt, the lean before reasoning no longer settles the answer.</b> Averaged over
+the workspace band, the same score predicts the eventual answer with AUC 0.54–0.58 with the criteria and 0.39–0.45
+with the notes. Layer by layer, the middle layers (33–45) track the reviewers' label nearly as well as zero-shot (mean
+AUC 0.69 against 0.74) but the eventual answer far less (0.58–0.59 against 0.87). The late workspace layers (51–59)
+lean the other way (mean 0.33–0.47 for the answer), which pulls the band average down. The share of false positives
+that already leaned MISLEADING drops from 78–95% to 55–58% and 42–51%, about what chance gives.</li>
+<li><b>The answer is still in the state, mostly in directions the lens does not read.</b> A linear probe on the same
+pre-reasoning state predicts the eventual full-reasoning answer with AUC 0.93 zero-shot, 0.95 with the criteria and
+0.94 with the notes (median over workspace layers). So under every prompt the answer is largely predictable from what
+the model has read before it reasons. With the criteria, little of it shows up in the TRUE/MISLEADING word directions
+that the J-lens score reads.</li>
+<li><b>During reasoning, the three prompts converge.</b> In the full-reasoning traces (every wrong output plus right
+ones with the same label), the J-space score separates the eventual answers best around the middle of the trace (AUC
+0.91–0.94 at 35–55% of it). It drops to 0.66–0.77 over the last 30% while the model double-checks, and becomes
+decisive at the answer (1.00). Only the starting point differs: 0.84 zero-shot, 0.53 with the criteria, 0.41 with the
+notes. The text first states its eventual verdict about three quarters of the way through (median 73–75%); the
+J-space lean settles for good only at 97–100% of the trace.</li>
+<li><b>What reasoning changes, it mostly changes to TRUE.</b> Of the answers that full reasoning changes relative to
+no thinking, 75 of 106 go to TRUE zero-shot, 177 of 184 with the criteria and 95 of 133 with the notes. The
+1,024-token budget, which cuts almost every trace, is the exception: its changes go mostly to MISLEADING zero-shot
+(82 of 126) and with the notes (172 of 211), and both ways with the criteria (80 and 92).</li>
+<li><b>The probe beats the model's answers, but a classifier on the text does nearly as well.</b> The probe predicts
+the reviewers' label with AUC 0.86–0.87 under every prompt. The model's own p(MISLEADING) reaches 0.61–0.71 zero-shot,
+0.73–0.80 with the criteria and 0.77–0.79 with the notes. But a TF-IDF classifier on the headline and story, trained
+the same way on about 890 labelled stories per fold, reaches 0.80 (the headline alone 0.60). The ratings are largely
+recoverable from the wording once labels are available, so most of what the probe finds need not be knowledge the
+model keeps to itself. The criteria bring the model's own ranking up to about the text classifier's level.</li>
+</ul>
+</div>
+<p class='sub'>Caveats: one sample per story and condition. The ratings judge the reporting on ten criteria, not
+whether a claim is true. FakeHealth's own split counts 3-star stories as true; leaving them out makes the two classes
+easier to tell apart than in the paper. Prompt 3's notes were summarized by the same model and cover four of the ten
+criteria. The argument shares come from keyword tags and are approximate.</p>
+</section>

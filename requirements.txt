@@ -1,0 +1,13 @@
+# Python 3.12. Versions used for the runs in this repository.
+# Install the torch build for your platform first if the default wheel does not match your GPU (the runs used CUDA 13).
+torch==2.9.0
+transformers==5.22.1
+accelerate==1.15.0
+httpx==0.28.1
+numpy==2.5.4
+pandas==3.1.0
+scikit-learn==1.9.1
+scipy==1.18.1
+matplotlib==3.11.2
+joblib==1.6.0
+threadpoolctl==3.7.0

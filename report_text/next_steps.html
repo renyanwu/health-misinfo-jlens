@@ -1,0 +1,29 @@
+<section class='read'>
+<h2>For the meeting: possible next steps</h2>
+<p class='sub'>Roughly ordered by how much each could change the conclusions above.</p>
+<ol>
+<li><b>Ask per criterion, as the reviewers did.</b> FakeHealth records each reviewer's Satisfactory / Not
+Satisfactory / Not Applicable answer on all ten criteria for every story. Asking the model for one structured label
+per criterion (the paper's prompt-2 output) would show which criteria it judges like the reviewers and which it
+misses, and the stars could be rebuilt from its answers. This is the closest match to how the labels were made, and
+it would test the explanation above: the model judges the science, the reviewers judged the reporting.</li>
+<li><b>Run the paper's set-up for a direct comparison.</b> The 606 HealthRelease press releases (3-star releases
+counted as true) with the same three prompts would make the numbers comparable with GPT-4 and Gemini 1.5 Pro. Adding
+back the 506 three-star HealthStory stories with saved text would show how much the cleaner split helps here. Prompt
+3's notes, which now come from those stories, would then have to come from a held-out part of the data.</li>
+<li><b>Use the probability, not the sampled word.</b> Without thinking, a cross-validated threshold on p(MISLEADING)
+already gains 1.3–3.6 accuracy points, and with the criteria p ranks the stories about as well as a supervised text
+classifier (AUC 0.80). After medium or high reasoning this does not work, because the probabilities sit at 0 or 1.</li>
+<li><b>Several samples per story.</b> Medium and high are in effect two samples of unconstrained reasoning, and their
+answers differ on 8–12% of stories. Five to ten samples per story would separate sampling noise from systematic
+errors and give a usable confidence after reasoning.</li>
+<li><b>Causal test of the J-space lean.</b> Zero-shot, the lean before reasoning predicts the answer with AUC
+0.84–0.90; adding or subtracting the verdict direction at the last prompt token would show whether it drives the
+answer. With the criteria, the direction to steer would be the probe's, since the lens no longer reads it there.</li>
+<li><b>Prompt wording.</b> The prompt changes recall far more than reasoning does. Its definition of MISLEADING
+("false, inaccurate, exaggerated, or missing information a reader needs to judge the claims") is one wording; two or
+three variants of prompt 1 would show how much of the zero-shot gap is the definition.</li>
+<li><b>SciFact (paused).</b> The fresh structured SciFact run with the new budgets was paused part-way to run
+prompts 2 and 3. It resumes where it stopped (no thinking, low and medium still to run, then J-space).</li>
+</ol>
+</section>
