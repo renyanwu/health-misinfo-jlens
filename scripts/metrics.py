@@ -225,6 +225,8 @@ def main():
         brows = []
         for lo, hi in bins:
             us = hl[(hl >= lo) & ((hl < hi) if hi else True)].index
+            if not len(us):
+                continue
             row = {"high_thinking_tokens": f"{lo}–{hi}" if hi else f"≥ {lo}", "claims": len(us)}
             for c in conds:
                 d = df[(df.condition == c) & df.uid.isin(us)]
